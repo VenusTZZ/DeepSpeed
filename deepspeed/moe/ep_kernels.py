@@ -47,12 +47,19 @@ TOKEN_GROUP_ALIGN_SIZE_M = 8
  - mxfp8: 32 (scaling block size)
 """
 
-NPU_DEVICE_PERMUTE_MIN_GROUPS = 64
-
 
 def prefer_cpu_permutation_indices(device_type: str, group_count: int) -> bool:
-    """Use host indexing when device launch overhead dominates small NPU groups."""
-    return device_type == "cpu" or (device_type == "npu" and group_count < NPU_DEVICE_PERMUTE_MIN_GROUPS)
+    """Whether the host should build permutation indices for this device and group count.
+
+    Host indexing always wins on CPU; every accelerator publishes the group count below which
+    building indices on the host beats launching its kernel.
+    """
+    if device_type == "cpu":
+        return True
+    from deepspeed.accelerator.real_accelerator import host_permutation_index_max_groups
+
+    max_groups = host_permutation_index_max_groups(device_type)
+    return 0 < group_count < max_groups
 
 
 # ---------------------------------------------------------------------------

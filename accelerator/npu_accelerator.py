@@ -25,6 +25,13 @@ ACL_SUCCESS = 0
 # https://www.hiascend.com/document/detail/zh/CANNCommunityEdition/latest/API/runtimeapi/aclcppdevg_03_2128.html
 ACL_HOST_REG_MAPPED = 0x2
 
+# Training formats this accelerator can hand an AO config class to, as
+# format name -> (module relative to this package, factory). A new format adds one row,
+# not another branch.
+_TRAINING_QUANTIZATION_CONFIGS = {
+    "hifloat8": (".npu.hifloat8", "get_hifloat8_config_class"),
+}
+
 
 def _npu_host_copy_funcs():
     """Resolve the npurt host-registration functions, or (None, reason).
@@ -61,11 +68,11 @@ class NPU_Accelerator(DeepSpeedAccelerator):
         return self.is_synchronized_device()
 
     def get_training_quantization_config(self, format_name):
-        if format_name == "hifloat8":
-            from .npu.hifloat8 import get_hifloat8_config_class
-
-            return get_hifloat8_config_class()
-        return None
+        loader = _TRAINING_QUANTIZATION_CONFIGS.get(format_name)
+        if loader is None:
+            return None
+        module_name, factory_name = loader
+        return getattr(importlib.import_module(module_name, package=__package__), factory_name)()
 
     def get_grouped_mm(self):
         from deepspeed.ops.npu.grouped_mm import grouped_mm

@@ -1785,8 +1785,9 @@ class DeepSpeedEngine(Module):
     def bfloat16_enabled(self):
         return self._config.bfloat16_config.enabled
 
-    def hifloat8_enabled(self):
-        return self._config.hifloat8_config["enabled"]
+    def torchao_quantization_format(self):
+        """The enabled TorchAO training format, or None when no TorchAO conversion is configured."""
+        return self._config.torchao_config.enabled_format
 
     def fp16_master_weights_and_gradients(self):
         return self._config.float16_config.fp16_master_weights_and_grads

@@ -44,6 +44,19 @@ def _validate_accelerator(accel_obj):
     #    f'{accel_obj.__class__.__name__} accelerator fails is_available() test'
 
 
+# Accelerator policy for token-permutation indices: the group count below which building them on
+# the host beats launching a device kernel. Accelerators that gain nothing from host indexing stay
+# out of the table; a new accelerator adds one row instead of another device check in the kernels.
+_HOST_PERMUTATION_INDEX_MAX_GROUPS = {
+    "npu": 64,
+}
+
+
+def host_permutation_index_max_groups(device_type: str) -> int:
+    """Group count below which this device type should build permutation indices on the host."""
+    return _HOST_PERMUTATION_INDEX_MAX_GROUPS.get(device_type, 0)
+
+
 def is_current_accelerator_supported():
     return get_accelerator().device_name() in SUPPORTED_ACCELERATOR_LIST
 

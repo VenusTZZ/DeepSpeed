@@ -3,13 +3,13 @@
 
 # DeepSpeed Team
 
-import re
 from typing import Any, List, Literal
 
-from pydantic import Field, field_validator, model_validator
+from pydantic import Field, PrivateAttr, field_validator, model_validator
 
 from deepspeed.runtime.config import DeepSpeedConfigError
 from deepspeed.runtime.config_utils import DeepSpeedConfigModel
+from deepspeed.runtime.quantization.torchao_formats import get_torchao_format, registered_torchao_formats
 
 QUANTIZATION = "quantization"
 
@@ -105,80 +105,76 @@ class SubchannelQuantizedMatmulConfig(DeepSpeedConfigModel):
 
 
 HIFLOAT8 = "hifloat8"
-HIFLOAT8_DEFAULT = {
-    "enabled": False,
-    "backend": "torchao",
-    "module_name_patterns": (),
-    "min_numel": 0,
-    "expected_module_count": None,
-    "config": None,
-    "module_configs": None,
-}
-
-
-def _parse_hifloat8_config(config):
-    if not isinstance(config, dict):
-        raise DeepSpeedConfigError(f"'{HIFLOAT8}' must be an object, got {type(config).__name__}")
-
-    unknown = sorted(set(config) - set(HIFLOAT8_DEFAULT))
-    if unknown:
-        raise DeepSpeedConfigError(f"Unknown '{HIFLOAT8}' fields: {unknown}")
-
-    result = dict(HIFLOAT8_DEFAULT)
-    result.update(config)
-    if not isinstance(result["enabled"], bool):
-        raise DeepSpeedConfigError("'hifloat8.enabled' must be a boolean")
-    if result["backend"] == "torchao_npu":
-        result["backend"] = "torchao"
-    if result["backend"] != "torchao":
-        raise DeepSpeedConfigError("'hifloat8.backend' must be 'torchao'; the legacy torch_npu helper was removed")
-    policy = result["config"]
-    if policy is not None:
-        if not isinstance(policy, dict):
-            raise DeepSpeedConfigError("'hifloat8.config' must be an object or null")
-    module_configs = result["module_configs"]
-    if module_configs is not None:
-        if not isinstance(module_configs, dict):
-            raise DeepSpeedConfigError("'hifloat8.module_configs' must be an object or null")
-        for selector, recipe in module_configs.items():
-            if not isinstance(selector, str):
-                raise DeepSpeedConfigError("'hifloat8.module_configs' keys must be module names or re: patterns")
-            if recipe is not None and not isinstance(recipe, dict):
-                raise DeepSpeedConfigError(f"HiFloat8 recipe for {selector!r} must be an object or null")
-            if selector.startswith("re:"):
-                try:
-                    re.compile(selector[3:])
-                except re.error as error:
-                    raise DeepSpeedConfigError(
-                        f"Invalid HiFloat8 module_configs regex {selector!r}: {error}") from error
-    patterns = result["module_name_patterns"]
-    if not isinstance(patterns,
-                      (list, tuple)) or not all(isinstance(pattern, str) and pattern for pattern in patterns):
-        raise DeepSpeedConfigError("'hifloat8.module_name_patterns' must be a list of non-empty strings")
-    if result["enabled"] and not patterns and not module_configs:
-        raise DeepSpeedConfigError("HiFloat8 requires module_name_patterns or module_configs when enabled")
-    min_numel = result["min_numel"]
-    if isinstance(min_numel, bool) or not isinstance(min_numel, int) or min_numel < 0:
-        raise DeepSpeedConfigError("'hifloat8.min_numel' must be a non-negative integer")
-    expected_count = result["expected_module_count"]
-    if expected_count is not None and (isinstance(expected_count, bool) or not isinstance(expected_count, int)
-                                       or expected_count <= 0):
-        raise DeepSpeedConfigError("'hifloat8.expected_module_count' must be a positive integer or null")
-    result["module_name_patterns"] = tuple(patterns)
-    return result
 
 
 class TorchAOQuantizationConfig(DeepSpeedConfigModel):
-    hifloat8: dict[str, Any] = Field(default_factory=dict)
+    """One TorchAO training format per engine, selected by name.
 
-    @field_validator("hifloat8", mode="before")
+    Every format brings its own recipe schema through the format registry, so this class
+    validates whatever ``quantization.torchao.<format>`` section the selected format defines.
+    ``torchao.hifloat8`` stays the spelling existing configs use; it is folded into
+    ``format="hifloat8"`` so that every consumer reads one shape.
+    """
+
+    format: str = ""
+    config: dict[str, Any] | None = None
+    # Parsed recipes keyed by format; private so that resolving them does not re-enter the
+    # assignment validators this base class enables.
+    _recipes: dict[str, dict[str, Any]] = PrivateAttr(default_factory=dict)
+
+    @model_validator(mode="before")
     @classmethod
-    def _validate_hifloat8(cls, value):
-        return _parse_hifloat8_config(value)
+    def _fold_legacy_section(cls, value):
+        if not isinstance(value, dict):
+            return value
+        value = dict(value)
+        legacy = value.pop(HIFLOAT8, None)
+        if legacy is not None:
+            if value.get("format"):
+                raise DeepSpeedConfigError(
+                    "Set only one of quantization.torchao.format and quantization.torchao.hifloat8")
+            value["format"] = HIFLOAT8
+            value["config"] = legacy
+        return value
+
+    @field_validator("config", mode="before")
+    @classmethod
+    def _validate_config(cls, value):
+        if value is not None and not isinstance(value, dict):
+            raise DeepSpeedConfigError("'torchao.config' must be an object or null")
+        return value
+
+    @model_validator(mode="after")
+    def _resolve_format(self):
+        registered = registered_torchao_formats()
+        if self.format:
+            if self.format not in registered:
+                raise DeepSpeedConfigError(f"'torchao.format' must be one of {sorted(registered)}, "
+                                           f"got {self.format!r}")
+            self._recipes[self.format] = get_torchao_format(self.format).parse_recipe(self.config or {})
+        # The HiFloat8 section stays readable even when another format is selected, and stays the
+        # live dict legacy callers edit in place.
+        self._recipes.setdefault(HIFLOAT8, get_torchao_format(HIFLOAT8).parse_recipe({}))
+        return self
+
+    @property
+    def hifloat8(self) -> dict[str, Any]:
+        """The parsed HiFloat8 section, always populated so legacy callers keep reading it."""
+        return self._recipes[HIFLOAT8]
 
     @property
     def enabled(self):
-        return self.hifloat8["enabled"]
+        return self.enabled_format is not None
+
+    @property
+    def enabled_format(self):
+        if not self.format:
+            return None
+        return self.format if self._recipes[self.format].get("enabled") else None
+
+    def recipe(self):
+        """The recipe the enabled format reads, kept live for callers that edit it in place."""
+        return self._recipes[self.format]
 
 
 # The nested spelling sets the GEMM format family. The old flat spelling
