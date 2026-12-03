@@ -47,7 +47,7 @@ Use GAS 8/32/64 and the same script. The small/large pair keeps hidden/heads fix
 | --- | --- | ---: |
 | small | `--layers 8 --hidden 2048 --heads 16` | 92.4M |
 | main | `--layers 24 --hidden 2048 --heads 16` | 268.8M |
-| large | `--layers 48 --hidden 2048 --heads 16` | 537.6M |
+| large | `--layers 48 --hidden 2048 --heads 16` | 533.4M |
 
 The 4-layer/hidden-4096 case (`--layers 4 --hidden 4096 --heads 32`, 180.5M/rank) is an optional negative control: K/V communication is small relative to compute, so deferred/coalesced gains should shrink.
 
