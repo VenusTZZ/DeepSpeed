@@ -1511,6 +1511,94 @@ def _sum_replicated_kv_gradient(grad, kv_start, group):
     return grad
 
 
+class _ReplicatedKvCoalescer:
+    """Coalesce all replicated K/V gradient all-reduces of one backward.
+
+    Each reducer stages its K/V rows into a flat buffer instead of issuing its own collective.
+    The engine flushes the buffer once, after all tensor hooks have run and before the optimizer
+    consumes the gradients. This keeps the per-micro-batch reduction timing of the correctness
+    fix in #8962: it does not depend on the whole accumulation window staying in ``param.grad``.
+    """
+
+    def __init__(self, reducers):
+        self.reducers = list(reducers)
+        self.group = self.reducers[0].group
+        self._slices = []
+        offset = 0
+        for reducer in self.reducers:
+            param = reducer.param
+            rows = param.shape[0] - reducer.kv_start
+            if rows <= 0:
+                numel = 0
+                shape = ()
+            else:
+                shape = tuple(param.shape[1:])
+                numel = rows * (param.numel() // param.shape[0])
+            self._slices.append((reducer, offset, numel, rows, shape))
+            offset += numel
+        self._total_numel = offset
+        self._buffer = None
+        self._active = False
+        self._staged_any = False
+
+    @property
+    def active(self):
+        return self._active
+
+    def begin_backward(self, active):
+        """Start one micro-batch; a disabled or empty coalescer leaves the hooks on the old path."""
+        self._active = bool(active and self._total_numel > 0)
+        self._staged_any = False
+        if self._buffer is not None:
+            self._buffer.zero_()
+
+    def _slice_for(self, reducer):
+        for item in self._slices:
+            if item[0] is reducer:
+                return item
+        return None
+
+    def stage(self, reducer, kv_grad):
+        """Copy one reducer's K/V rows into the flat buffer; return False to use the old path."""
+        if not self._active:
+            return False
+        if kv_grad.numel() == 0:
+            return True
+        item = self._slice_for(reducer)
+        if item is None:
+            return False
+        _, offset, numel, _, _ = item
+        if kv_grad.numel() != numel:
+            return False
+        if self._buffer is None:
+            self._buffer = torch.zeros(self._total_numel, dtype=kv_grad.dtype, device=kv_grad.device)
+        elif self._buffer.dtype != kv_grad.dtype or self._buffer.device != kv_grad.device:
+            return False
+        self._buffer[offset:offset + numel].add_(kv_grad.reshape(-1))
+        self._staged_any = True
+        return True
+
+    def flush(self):
+        """One all-reduce for the whole micro-batch, then add the reduced rows back to each grad."""
+        active = self._active
+        self._active = False
+        if not active or not self._staged_any or self._buffer is None:
+            return
+        dist.all_reduce(self._buffer, group=self.group)
+        for reducer, offset, numel, rows, shape in self._slices:
+            grad = reducer.param.grad
+            if grad is None or numel == 0:
+                continue
+            dst = grad.narrow(0, reducer.kv_start, rows)
+            src = self._buffer[offset:offset + numel]
+            if shape:
+                src = src.view(rows, *shape)
+            else:
+                src = src.view(rows)
+            dst.add_(src)
+        self._staged_any = False
+
+
 class _ReplicatedKvGradReducer:
     """Sum each micro-batch's replicated K/V gradient exactly once.
 
@@ -1534,6 +1622,7 @@ class _ReplicatedKvGradReducer:
         self._boundary_reduced = False
         self._accumulation_boundary = True
         self._defer_allowed = False
+        self.coalescer = None
 
     def set_accumulation_state(self, is_boundary, defer_allowed):
         """Record the engine's accumulation state for this backward.
@@ -1554,6 +1643,16 @@ class _ReplicatedKvGradReducer:
         self._tensor_hook_ran = True
         if self._defer_allowed:
             return grad
+        if self.coalescer is not None and self.coalescer.active:
+            kv_grad = grad.narrow(0, self.kv_start, grad.shape[0] - self.kv_start)
+            if self.coalescer.stage(self, kv_grad):
+                # Stage the local K/V rows and let PyTorch accumulate only the non-K/V rows for
+                # this micro-batch. The coalescer adds the reduced rows back at the epilogue.
+                self._grad = None
+                self._kv = None
+                out = grad.clone()
+                out.narrow(0, self.kv_start, grad.shape[0] - self.kv_start).zero_()
+                return out
         return _sum_replicated_kv_gradient(grad, self.kv_start, self.group)
 
     def _reduce_new_kv_rows(self, grad, kv_grad, use_delta):
@@ -1580,6 +1679,15 @@ class _ReplicatedKvGradReducer:
             self._boundary_reduced = False
             return
         kv_grad = grad.narrow(0, self.kv_start, grad.shape[0] - self.kv_start)
+        if self.coalescer is not None and self.coalescer.active:
+            if self._tensor_hook_ran:
+                # The tensor hook staged this micro-batch's K/V rows and zeroed them before
+                # accumulation; the engine flushes the coalesced buffer in its epilogue.
+                self._tensor_hook_ran = False
+                return
+            # Backends that skip the tensor hook still need the per-micro-batch fallback.
+            self._reduce_new_kv_rows(grad, kv_grad, use_delta=True)
+            return
         if self._defer_allowed:
             if not self._accumulation_boundary:
                 # Only the boundary reduces; keep this window's local partial for it.

@@ -48,7 +48,7 @@ from deepspeed.runtime.bf16_optimizer import BF16_Optimizer
 
 from deepspeed.linear.optimized_linear import LoRAOptimizedLinear
 from deepspeed.module_inject.layers import (GatherReplacedLayerParams, configure_tensor_parallel_runtime,
-                                            collect_autotp_universal_checkpoint_info)
+                                            collect_autotp_universal_checkpoint_info, _ReplicatedKvCoalescer)
 from deepspeed.module_inject.auto_ep_folding import (clear_autoep_folding_gradient_corrected,
                                                      is_autoep_folding_gradient_corrected,
                                                      reduce_autoep_folding_gradient)
@@ -587,6 +587,13 @@ class DeepSpeedEngine(Module):
 
         self._is_gradient_accumulation_boundary = None
         self._replicated_kv_reducers = []
+        # Benchmark/experiment switch; "auto" keeps the PR's deferral behavior. "per_micro"
+        # forces the pre-deferral path, "coalesced" packs all K/V all-reduces of one backward
+        # into one collective while keeping the per-micro-batch reduction timing.
+        self._replicated_kv_mode = os.environ.get("DS_KV_REDUCE_MODE", "auto").strip().lower()
+        if self._replicated_kv_mode not in ("auto", "per_micro", "coalesced"):
+            raise ValueError(f"unknown DS_KV_REDUCE_MODE={self._replicated_kv_mode!r}")
+        self._replicated_kv_coalescer = None
         # Deferral is a per-window decision; see _backward_prologue.
         self._replicated_kv_window = None
         self._replicated_kv_boundaries = 0
@@ -636,6 +643,10 @@ class DeepSpeedEngine(Module):
             self._replicated_kv_reducers = [
                 p._ds_replicated_kv_reducer for p in model.parameters() if hasattr(p, "_ds_replicated_kv_reducer")
             ]
+            if self._replicated_kv_reducers and self._replicated_kv_mode == "coalesced":
+                self._replicated_kv_coalescer = _ReplicatedKvCoalescer(self._replicated_kv_reducers)
+                for reducer in self._replicated_kv_reducers:
+                    reducer.coalescer = self._replicated_kv_coalescer
         self._configure_quantization(model)
         see_memory_usage("DeepSpeed Engine: After args sanity test", force=self.memory_breakdown())
         self._set_distributed_vars(args)
@@ -3311,6 +3322,26 @@ class DeepSpeedEngine(Module):
                                "have no tensor-parallel gradient all-reduce. Set requires_grad before "
                                "deepspeed.initialize instead of unfreezing them afterwards.")
 
+    def _coalesced_kv_allowed(self):
+        """Whether the coalesced K/V path can see the whole local gradient in ``param.grad``."""
+        if self._replicated_kv_mode != "coalesced":
+            return False
+        stage = self.zero_optimization_stage()
+        if stage not in (0, 1, 2):
+            return False
+        if isinstance(self.optimizer, BF16_Optimizer) or self.zero_use_cpu_optimizer():
+            return False
+        if stage == ZeroStageEnum.optimizer_states:
+            if not isinstance(self.optimizer, DeepSpeedZeroOptimizer):
+                return False
+            if getattr(self.optimizer, "use_grad_accum_attribute", True):
+                return False
+        if self.zenflow or self.pipeline_parallelism or self.is_deepcompile_active():
+            return False
+        if getattr(self.optimizer, "_coalesce_grad_reduction", False):
+            return False
+        return True
+
     def _backward_prologue(self):
         if is_functorch_transforming():
             return
@@ -3325,22 +3356,28 @@ class DeepSpeedEngine(Module):
             # mixing paths double-counts, and manual windows need not align with the configured
             # accumulation length.
             is_boundary = self.is_gradient_accumulation_boundary()
-            window = self._replicated_kv_boundaries
-            if window != self._replicated_kv_window:
-                self._replicated_kv_window = window
-                stage = self.zero_optimization_stage()
-                optimizer = self.optimizer
-                if stage == ZeroStageEnum.disabled:
-                    gradient_is_local = (not isinstance(optimizer, BF16_Optimizer)
-                                         and not self.zero_use_cpu_optimizer())
-                else:
-                    gradient_is_local = (stage == ZeroStageEnum.optimizer_states
-                                         and isinstance(optimizer, DeepSpeedZeroOptimizer)
-                                         and not getattr(optimizer, "use_grad_accum_attribute", True)
-                                         and not self.zero_use_cpu_optimizer() and not self.zenflow)
-                self._replicated_kv_window_defer = (gradient_is_local and self.gradient_accumulation_steps() > 1
-                                                    and self.managed_gradient_accumulation()
-                                                    and not self.inside_no_sync_ctxt and not self.pipeline_parallelism)
+            if self._replicated_kv_coalescer is not None:
+                self._replicated_kv_coalescer.begin_backward(self._coalesced_kv_allowed())
+            if self._replicated_kv_mode in ("per_micro", "coalesced"):
+                self._replicated_kv_window_defer = False
+            else:
+                window = self._replicated_kv_boundaries
+                if window != self._replicated_kv_window:
+                    self._replicated_kv_window = window
+                    stage = self.zero_optimization_stage()
+                    optimizer = self.optimizer
+                    if stage == ZeroStageEnum.disabled:
+                        gradient_is_local = (not isinstance(optimizer, BF16_Optimizer)
+                                             and not self.zero_use_cpu_optimizer())
+                    else:
+                        gradient_is_local = (stage == ZeroStageEnum.optimizer_states
+                                             and isinstance(optimizer, DeepSpeedZeroOptimizer)
+                                             and not getattr(optimizer, "use_grad_accum_attribute", True)
+                                             and not self.zero_use_cpu_optimizer() and not self.zenflow)
+                    self._replicated_kv_window_defer = (gradient_is_local and self.gradient_accumulation_steps() > 1
+                                                        and self.managed_gradient_accumulation()
+                                                        and not self.inside_no_sync_ctxt
+                                                        and not self.pipeline_parallelism)
             defer_allowed = self._replicated_kv_window_defer
             for reducer in self._replicated_kv_reducers:
                 reducer.set_accumulation_state(is_boundary, defer_allowed)
@@ -3380,6 +3417,10 @@ class DeepSpeedEngine(Module):
     def _backward_epilogue(self):
         self._stop_timers(self.engine_timers.backward_inner_timers)
         self._start_timers(self.engine_timers.backward_reduce_timers)
+        if self._replicated_kv_coalescer is not None:
+            # One collective for all replicated K/V rows of this micro-batch, before the
+            # optimizer's epilogue can move or partition the gradients.
+            self._replicated_kv_coalescer.flush()
         # BF16_Optimizer (without immediate_grad_update) accumulates low
         # precision grads into a separate fp32 buffer in backward_epilogue().
         # Run it before allreduce so the boundary microbatch is reduced.
