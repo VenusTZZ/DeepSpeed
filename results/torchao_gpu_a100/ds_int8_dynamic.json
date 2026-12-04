@@ -1,0 +1,21 @@
+{
+  "arm": "int8_dynamic",
+  "format": "int8_dynamic",
+  "converted": 56,
+  "model": {
+    "layers": 8,
+    "hidden": 4096,
+    "intermediate": 11008,
+    "batch": 4,
+    "seq": 2048,
+    "tokens": 8192
+  },
+  "rounds_ms": [
+    77.02340469360351,
+    76.88057861328124,
+    77.01222152709961
+  ],
+  "mean_ms": 76.9720682779948,
+  "tokens_per_s": 106428.21718670089,
+  "weight_gib": 1.5659370422363281
+}

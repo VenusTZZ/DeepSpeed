@@ -1,0 +1,21 @@
+{
+  "arm": "bf16",
+  "format": null,
+  "converted": 0,
+  "model": {
+    "layers": 8,
+    "hidden": 4096,
+    "intermediate": 11008,
+    "batch": 4,
+    "seq": 2048,
+    "tokens": 8192
+  },
+  "rounds_ms": [
+    106.10908203125,
+    106.54678421020508,
+    106.55409469604493
+  ],
+  "mean_ms": 106.4033203125,
+  "tokens_per_s": 76990.0786548822,
+  "weight_gib": 2.8848953247070312
+}
