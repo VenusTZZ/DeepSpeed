@@ -55,7 +55,7 @@ Rationale:
 
 **XPU / Arc Pro B70 is out of scope for this experiment plan.** Do not treat the native-vs-torch pin-backend issue on XPU as a prerequisite or publish gate for application (3). Applications (1) and (2) may still fix that harness separately.
 
-**Ascend 910B3 is not a collection target for the CUDA-only harness.** This bench is CUDA-only and does not run on that NPU. The current accelerator-agnostic `saved_activation_offload/bench.py` does run on 910B3; the blog's 24K/16K rows are collected. Do not invent a number for the CUDA-only harness. **GH200 is measured** (`ds-pin-Xinyu-experiment.pdf`, `galleon` GPU0): Qwen3-8B, batch 1, K=-1, N=2, ZeRO-2 CPU AdamW, seq 8K/16K/32K. Pin vs pageable step time 1.14× / 1.13× / 1.17×. Report it on its own panel. Do not copy the H200 ratio. GB200 stays optional.
+**Ascend 910B3 is not a collection target for the CUDA-only harness.** This bench is CUDA-only and does not run on that NPU. The current accelerator-agnostic `saved_activation_offload/bench.py` does run on 910B3; the blog's 12K single-device rows and 8K eight-card rows are collected. Do not invent a number for the CUDA-only harness. **GH200 is measured** (`ds-pin-Xinyu-experiment.pdf`, `galleon` GPU0): Qwen3-8B, batch 1, K=-1, N=2, ZeRO-2 CPU AdamW, seq 8K/16K/32K. Pin vs pageable step time 1.14× / 1.13× / 1.17×. Report it on its own panel. Do not copy the H200 ratio. GB200 stays optional.
 
 ---
 
