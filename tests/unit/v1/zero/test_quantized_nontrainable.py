@@ -82,7 +82,7 @@ def _config(world_size, hpz_partition_size=None):
     }
 
 
-def _check_quantized_partition(param, full_weight, rank, steps=1.05):
+def _check_quantized_partition(param, full_weight, rank):
     q = param.ds_tensor.data
     scale = param.ds_tensor.ds_quant_scale
     assert q.dtype == torch.int8
@@ -93,9 +93,7 @@ def _check_quantized_partition(param, full_weight, rank, steps=1.05):
     dequantized = q.view(groups, elems).float() * scale.view(groups, 1)
     start = rank * q.numel()
     expected = full_weight.reshape(-1)[start:start + q.numel()].float().view(groups, elems)
-    # One stored scale is one quantization step. A checkpoint round trip
-    # dequantizes before saving and re-quantizes on load, so allow two steps.
-    bound = scale.view(groups, 1).expand(groups, elems) * steps
+    bound = scale.view(groups, 1).expand(groups, elems) * 1.05
     assert torch.all((dequantized - expected).abs() <= bound)
 
 
@@ -312,6 +310,10 @@ class TestZeroQuantizedNontrainableWeights(DistributedTest):
         initial = {name: p.detach().clone() for name, p in model.named_parameters()}
         engine, *_ = deepspeed.initialize(model=model, model_parameters=model.parameters(), config=_config(world_size))
         try:
+            frozen = {}
+            for name in ("w1", "w2"):
+                shard = getattr(model, name).ds_tensor
+                frozen[name] = (shard.clone(), shard.ds_quant_scale.clone())
             engine.save_checkpoint(ckpt_dir, tag="roundtrip")
         finally:
             engine.destroy()
@@ -327,7 +329,11 @@ class TestZeroQuantizedNontrainableWeights(DistributedTest):
         try:
             engine.load_checkpoint(ckpt_dir, tag="roundtrip")
             for name in ("w1", "w2"):
-                _check_quantized_partition(getattr(reloaded, name), initial[name], rank, steps=3.05)
+                shard = getattr(reloaded, name).ds_tensor
+                codes, scales = frozen[name]
+                assert torch.equal(shard, codes)
+                assert torch.equal(shard.ds_quant_scale, scales)
+                _check_quantized_partition(getattr(reloaded, name), initial[name], rank)
             out = engine(inputs)
             ref_out = _reference(initial["w1"], initial["w2"], initial["h"], inputs)
             torch_assert_close(out, ref_out, rtol=1e-2, atol=_FORWARD_TOL)
