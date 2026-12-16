@@ -2,7 +2,7 @@
 
 Reproduce blog application (3): credit-bounded saved MLP activation offload, no rematerialization, Qwen3-8B, ZeRO-2 CPU AdamW, pin vs pageable. The reference run is `autorun/logs/job-20261008T131352Z.log` on torch `2.14.0+cu130`.
 
-Do not modify DeepSpeed for this. The engine is `DeepSpeedExamples/benchmarks/cpu_offload/saved_activation_offload/` on branch `tjruwase/pin-memory-experiments` (`a7f80f4` on `sfc-gh-truwase/DeepSpeedExamples`). It calls accelerator `pin_memory` / `unpin_memory` and, with `--offload-optimizer`, existing ZeRO-2 CPU AdamW.
+Do not modify DeepSpeed for this. The engine is `DeepSpeedExamples/benchmarks/cpu_offload/saved_activation_offload/` on branch `pin-memory-experiments-npu` (`6b160a7` on `VenusTZZ/DeepSpeedExamples`). It calls accelerator `pin_memory` / `unpin_memory` and, with `--offload-optimizer`, existing ZeRO-2 CPU AdamW.
 
 Do not start `blogs/pinned-offload/08-2026/README.md`. Do not publish the momentum-free SGD sweep. Do not treat Qwen3.5 as required.
 
@@ -24,7 +24,7 @@ Reference medians from `job-20261008T131352Z` (20 measured steps, 5 warmup). Mat
 | 1024 | 2 | 6.676 → 3.392 s | 1.97× | 1.64 GiB | 0.98 |
 | 1024 | 3 | rerun | rerun | 2.46 GiB | rerun |
 
-Seq 1024 K=3 in that log exited 1 because `common.py` lost `build_hf_causal_lm` while the tree was rebased under the running job. That is not an OOM and not the expected result. On commit `a7f80f4` the import exists; the cell should pass. Headline row is seq 4096 K=3.
+Seq 1024 K=3 in that log exited 1 because `common.py` lost `build_hf_causal_lm` while the tree was rebased under the running job. That is not an OOM and not the expected result. On the current branch (`pin-memory-experiments-npu`, commit `6b160a7`) the import exists; the cell should pass. Headline row is seq 4096 K=3.
 
 `job-20261007T215537Z` is the same Adam recipe on torch `2.9.1+cu130`. Do not use it as the stack oracle.
 
