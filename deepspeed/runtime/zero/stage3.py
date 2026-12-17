@@ -2436,8 +2436,8 @@ class DeepSpeedZeroOptimizer_Stage3(ZeROOptimizer):
         quantizer_module = get_weight_quantizer()
 
         def quantize_dstensor(tensor):
-            assert tensor.dtype == torch.float16, (
-                f"zero_quantized_nontrainable_weights requires fp16 partitions, got {tensor.dtype}")
+            assert tensor.dtype in (torch.float16, torch.bfloat16), (
+                f"zero_quantized_nontrainable_weights requires fp16 or bf16 partitions, got {tensor.dtype}")
             partition_size = tensor.ds_numel
             ds_status = tensor.status
             final_location = tensor.final_location

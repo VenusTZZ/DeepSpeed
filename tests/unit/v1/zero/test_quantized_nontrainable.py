@@ -202,21 +202,26 @@ class TestZeroQuantizedNontrainableWeights(DistributedTest):
         finally:
             engine.destroy()
 
-    def test_quantize_nontrainable_params_after_init(self):
+    @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+    def test_quantize_nontrainable_params_after_init(self, dtype):
         if not _QUANTIZER_AVAILABLE:
             pytest.skip("quantizer op is not available")
-        if not get_accelerator().is_fp16_supported():
-            pytest.skip("requires fp16 support")
+        if dtype not in get_accelerator().supported_dtypes():
+            pytest.skip(f"requires {dtype} support")
 
         world_size = int(os.environ["WORLD_SIZE"])
         rank = dist.get_rank()
         device = get_accelerator().current_device_name()
         torch.manual_seed(0)
-        model = _QuantizedLeaf(freeze=False).half().to(device)
+        model = _QuantizedLeaf(freeze=False).to(device=device, dtype=dtype)
         initial = {name: p.detach().clone() for name, p in model.named_parameters()}
-        inputs = torch.randn(8, 768, device=device).half()
+        inputs = torch.randn(8, 768, device=device).to(dtype)
 
-        engine, *_ = deepspeed.initialize(model=model, model_parameters=model.parameters(), config=_config(world_size))
+        config = _config(world_size)
+        if dtype == torch.bfloat16:
+            del config["fp16"]
+            config["bf16"] = {"enabled": True}
+        engine, *_ = deepspeed.initialize(model=model, model_parameters=model.parameters(), config=config)
         try:
             for name in ("w1", "w2"):
                 assert not hasattr(getattr(model, name).ds_tensor, "ds_quant_scale")
