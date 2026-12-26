@@ -83,6 +83,8 @@ int reflow_create_adam_optimizer(int optimizer_id,
         std::string simd_type = "";
 #if defined(__AVX512__)
         simd_type = "AVX512";
+#elif defined(REFLOW_HAS_SVE)
+        simd_type = "SVE";
 #elif defined(__NEON__)
         simd_type = "NEON";
 #else
@@ -115,6 +117,26 @@ void Reflow_Adam_Optimizer::Step_8_FP16_HalfGrad(float* _params_fp32,
                                                  ds_store_precision_t* half_params,
                                                  float combined_scale)
 {
+#ifdef REFLOW_HAS_SVE
+    reflow_ready_loop(
+        _param_size, reflow_sve::block_size, single_ready_writer, false, [&](size_t i) {
+            reflow_sve::adam<true>(i,
+                                   std::min(i + reflow_sve::block_size, _param_size),
+                                   _params_fp32,
+                                   grads_half,
+                                   _exp_avg,
+                                   _exp_avg_sq,
+                                   half_params,
+                                   1.0f / combined_scale,
+                                   _betta1,
+                                   _betta2,
+                                   -_alpha / _bias_correction1,
+                                   _bias_correction2,
+                                   _eps,
+                                   _adamw_mode ? -_alpha * _weight_decay : _weight_decay,
+                                   _adamw_mode);
+        });
+#else
     size_t rounded_size = 0;
 #ifdef REFLOW_HAS_SIMD
     Step_AVX_HalfGrad<8, ds_grad_precision_t, ds_state_precision_t, ds_store_precision_t, true>(
@@ -192,6 +214,7 @@ void Reflow_Adam_Optimizer::Step_8_FP16_HalfGrad(float* _params_fp32,
             });
         }
     }
+#endif
 }
 
 // Half/BFloat16 gradient state-only update path.
@@ -203,6 +226,25 @@ void Reflow_Adam_Optimizer::Step_8_State_HalfGrad(float* _params_fp32,
                                                   size_t _param_size,
                                                   float combined_scale)
 {
+#ifdef REFLOW_HAS_SVE
+    reflow_ready_loop(_param_size, reflow_sve::block_size, false, false, [&](size_t i) {
+        reflow_sve::adam<false>(i,
+                                std::min(i + reflow_sve::block_size, _param_size),
+                                _params_fp32,
+                                grads_half,
+                                _exp_avg,
+                                _exp_avg_sq,
+                                static_cast<ds_grad_precision_t*>(nullptr),
+                                1.0f / combined_scale,
+                                _betta1,
+                                _betta2,
+                                -_alpha / _bias_correction1,
+                                _bias_correction2,
+                                _eps,
+                                _adamw_mode ? -_alpha * _weight_decay : _weight_decay,
+                                _adamw_mode);
+    });
+#else
     size_t rounded_size = 0;
 #ifdef REFLOW_HAS_SIMD
     Step_AVX_HalfGrad<8, ds_grad_precision_t, ds_state_precision_t, float, false>(
@@ -285,6 +327,7 @@ void Reflow_Adam_Optimizer::Step_8_State_HalfGrad(float* _params_fp32,
             }
         }
     }
+#endif
 }
 
 /* Half/BFloat16 gradient FP16-store path (params only, state skipped).
@@ -539,6 +582,28 @@ int reflow_ds_bf16_accumulate(torch::Tensor& dst, torch::Tensor& src)
     // Accumulation runs in bucket workers too; do not oversubscribe their smaller CPU masks.
     unsigned int num_threads = std::min(static_cast<unsigned int>(omp_get_max_threads()),
                                         reflow_get_available_cpu_count());
+#ifdef REFLOW_HAS_SVE
+    auto accumulate = [&](auto* out, auto* in) {
+        ReflowCPUAffinity affinity;
+#pragma omp parallel num_threads(num_threads)
+        {
+            affinity.apply();
+#pragma omp for schedule(static) nowait
+            for (size_t i = 0; i < param_size; i += reflow_sve::block_size) {
+                reflow_sve::accumulate(
+                    i, std::min(i + reflow_sve::block_size, param_size), out, in);
+            }
+        }
+    };
+    if (dst_type == torch::kBFloat16) {
+        accumulate(dst_c.data_ptr<c10::BFloat16>(), src_c.data_ptr<c10::BFloat16>());
+        return 0;
+    }
+    if (dst_type == torch::kFloat16) {
+        accumulate(dst_c.data_ptr<c10::Half>(), src_c.data_ptr<c10::Half>());
+        return 0;
+    }
+#else
     if (dst_type == torch::kBFloat16) {
         c10::BFloat16* dst_ptr = dst_c.data_ptr<c10::BFloat16>();
         c10::BFloat16* src_ptr = src_c.data_ptr<c10::BFloat16>();
@@ -569,9 +634,7 @@ int reflow_ds_bf16_accumulate(torch::Tensor& dst, torch::Tensor& src)
         }
         return 0;
     }
-#endif
 
-#ifdef REFLOW_HAS_SIMD
     if (dst_type == torch::kFloat16) {
         c10::Half* dst_ptr = dst_c.data_ptr<c10::Half>();
         c10::Half* src_ptr = src_c.data_ptr<c10::Half>();
@@ -604,5 +667,6 @@ int reflow_ds_bf16_accumulate(torch::Tensor& dst, torch::Tensor& src)
     }
 #endif
 
+#endif
     throw std::runtime_error("reflow_ds_bf16_accumulate: only BF16 and FP16 are supported");
 }

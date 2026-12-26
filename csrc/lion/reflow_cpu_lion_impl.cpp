@@ -69,6 +69,22 @@ void Reflow_Lion_Optimizer::Step_8_FP16_HalfGrad(float* _params_fp32,
                                                  ds_store_precision_t* half_params,
                                                  float combined_scale)
 {
+#ifdef REFLOW_HAS_SVE
+    reflow_ready_loop(
+        _param_size, reflow_sve::block_size, single_ready_writer, false, [&](size_t i) {
+            reflow_sve::lion<true>(i,
+                                   std::min(i + reflow_sve::block_size, _param_size),
+                                   _params_fp32,
+                                   grads_half,
+                                   _exp_avg,
+                                   half_params,
+                                   1.0f / combined_scale,
+                                   _betta1,
+                                   _betta2,
+                                   _alpha,
+                                   _weight_decay);
+        });
+#else
     size_t rounded_size = 0;
 #ifdef REFLOW_HAS_SIMD
     Step_AVX_FP16_HalfGrad<8, ds_store_precision_t, ds_grad_precision_t, ds_state_precision_t>(
@@ -133,6 +149,7 @@ void Reflow_Lion_Optimizer::Step_8_FP16_HalfGrad(float* _params_fp32,
             });
         }
     }
+#endif
 }
 
 // Half/BFloat16 gradient params (FP32 master) + state commit.
@@ -143,6 +160,21 @@ void Reflow_Lion_Optimizer::Step_8_State_HalfGrad(float* _params_fp32,
                                                   size_t _param_size,
                                                   float combined_scale)
 {
+#ifdef REFLOW_HAS_SVE
+    reflow_ready_loop(_param_size, reflow_sve::block_size, false, false, [&](size_t i) {
+        reflow_sve::lion<false>(i,
+                                std::min(i + reflow_sve::block_size, _param_size),
+                                _params_fp32,
+                                grads_half,
+                                _exp_avg,
+                                static_cast<ds_grad_precision_t*>(nullptr),
+                                1.0f / combined_scale,
+                                _betta1,
+                                _betta2,
+                                _alpha,
+                                _weight_decay);
+    });
+#else
     size_t rounded_size = 0;
 #ifdef REFLOW_HAS_SIMD
     Step_AVX_HalfGrad<8, ds_grad_precision_t, ds_state_precision_t>(
@@ -205,6 +237,7 @@ void Reflow_Lion_Optimizer::Step_8_State_HalfGrad(float* _params_fp32,
             }
         }
     }
+#endif
 }
 
 int reflow_create_lion_optimizer(int optimizer_id,
@@ -230,6 +263,8 @@ int reflow_create_lion_optimizer(int optimizer_id,
         std::string simd_type = "";
 #if defined(__AVX512__)
         simd_type = "AVX512";
+#elif defined(REFLOW_HAS_SVE)
+        simd_type = "SVE";
 #elif defined(__NEON__)
         simd_type = "NEON";
 #else

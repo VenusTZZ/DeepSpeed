@@ -27,8 +27,9 @@ Reflow selects the CPU kernels for Adam, AdamW, Lion, and gradient accumulation 
 | x86 | AVX2 | 256 bits |
 | x86 | AVX-512 | 512 bits |
 | AArch64 | NEON | 128 bits |
+| AArch64 | SVE | Per-thread vector length |
 
-This NEON path supports AArch64 hosts without SVE. On SVE hosts, use standard ZeRO-Offload.
+On AArch64, Reflow uses SVE when the host supports it and the compiler enables it for the build. Otherwise, Reflow uses NEON.
 
 If the CPU build lacks a supported instruction set, Reflow cannot create the optimizer. Remove the `reflow` block to use standard ZeRO-Offload.
 

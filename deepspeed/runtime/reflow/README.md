@@ -89,6 +89,7 @@ NUMA-local CPU mask, and a worker restores that mask after running Persist.
 | `csrc/adam/reflow_cpu_adam_impl.cpp`, `csrc/includes/reflow_cpu_adam.h` | The SIMD CPU-Adam kernels and the `reflow_*` C++ entry points (half-grad param generation, half-grad state commit, and half-precision gradient accumulation). |
 | `csrc/lion/reflow_cpu_lion_impl.cpp`, `csrc/includes/reflow_cpu_lion.h` | The matching SIMD CPU-Lion kernels and `reflow_lion_*` C++ entry points (single-momentum, sign-based update). |
 | `csrc/includes/reflow_cpu_affinity.h` | Applies each worker CPU mask to its retained OpenMP helper threads when the worker moves or the state commit widens for backward. |
+| `csrc/includes/reflow_sve.h` | SVE kernels for Adam, Lion, and gradient accumulation. Each worker uses `svcntw()` and masks the final partial vector. |
 | `csrc/includes/reflow_simd.h` | Reflow-only SIMD conversions and streaming stores, layered on the shared `simd.h`. |
 | `csrc/adam/reflow_cpu_adam_bindings.cpp`, `csrc/lion/reflow_cpu_lion_bindings.cpp` | Reflow Python bindings and GIL-released worker wrappers, built as independent ReFlow CPU optimizer modules. |
 
@@ -97,7 +98,8 @@ NUMA-local CPU mask, and a worker restores that mask after running Persist.
 Reflow builds its Adam and Lion extensions separately from the standard CPU optimizers.
 `ReflowCPUOp` in `op_builder/cpu/reflow.py` selects the instruction set from the host CPU capabilities.
 The x86 kernels require AVX2, FMA, and F16C. The AVX-512 path additionally requires AVX-512F, BW, DQ, and VL.
-On AArch64, the builder accepts 128-bit NEON on hosts without SVE. SVE hosts are unsupported.
+On AArch64, the builder keeps NEON available when it detects SVE. `reflow_simd.h` enables the native
+SVE kernels only when the compiler also defines `__ARM_FEATURE_SVE`. Otherwise the build uses NEON.
 
 The extensions build on first use by default. Set `DS_BUILD_REFLOW_CPU_ADAM=1`
 or `DS_BUILD_REFLOW_CPU_LION=1` to pre-build the corresponding extension.

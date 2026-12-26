@@ -125,11 +125,11 @@ def test_reflow_builder_ignores_the_accelerator_name(builder, monkeypatch):
 
 @pytest.mark.parametrize("builder", [ReflowCPUAdamBuilder, ReflowCPULionBuilder])
 @pytest.mark.parametrize("flags", [{"asimd"}, {"asimd", "sve"}])
-def test_reflow_builder_requires_non_sve_aarch64(builder, flags, monkeypatch):
+def test_reflow_builder_accepts_aarch64(builder, flags, monkeypatch):
     import deepspeed.ops.op_builder.builder as builder_module
 
     monkeypatch.setattr(builder_module, "_cpu_info", lambda: ("ARM_8", flags))
-    assert builder().is_compatible() == ("sve" not in flags)
+    assert builder().is_compatible()
 
 
 @pytest.mark.parametrize("normal, reflow, symbol", [
@@ -408,9 +408,12 @@ def test_accumulation_matches_addition_on_restricted_worker_cpus(dtype, size):
     module = ReflowCPUAdamBuilder().load()
     cpus = sorted(os.sched_getaffinity(0))
     generator = torch.Generator().manual_seed(1234)
-    dst = torch.randn(size, generator=generator).to(dtype)
-    src = torch.randn(size, generator=generator).to(dtype)
-    expected = (dst.float() + src.float()).to(dtype)
+    # Exercise unaligned partitions and catch stores beyond the last active lane.
+    storage = torch.randn(size + 65, generator=generator).to(dtype)
+    dst = storage[1:1 + size]
+    src = torch.randn(size + 65, generator=generator).to(dtype)[1:1 + size]
+    expected = storage.clone()
+    expected[1:1 + size] = (dst.float() + src.float()).to(dtype)
 
     def accumulate():
         os.sched_setaffinity(0, cpus[:1])
@@ -418,8 +421,7 @@ def test_accumulation_matches_addition_on_restricted_worker_cpus(dtype, size):
 
     with ThreadPoolExecutor(max_workers=1) as executor:
         executor.submit(accumulate).result()
-    # A restricted OpenMP team must still finish every SIMD chunk and the non-vectorized tail.
-    assert torch.equal(dst, expected)
+    assert torch.equal(storage, expected)
 
 
 @pytest.mark.parametrize('adamw_mode', [False, True], ids=['adam', 'adamw'])

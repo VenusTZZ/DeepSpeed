@@ -5,6 +5,11 @@
 
 #include "simd.h"
 
+#if defined(__SVE__) && defined(__ARM_FEATURE_SVE)
+#define REFLOW_HAS_SVE
+#include "reflow_sve.h"
+#endif
+
 #if defined(__AVX512__) || defined(__AVX256__) || defined(__NEON__)
 #define REFLOW_HAS_SIMD
 #endif
