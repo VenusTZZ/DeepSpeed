@@ -73,6 +73,37 @@ def test_reflow_rejects_nonpositive_h2d_chunks(size):
         DeepSpeedConfig(minimal_reflow_config({"h2d_chunk_size_mib": size}))
 
 
+def test_npu_numa_node_uses_pci_numa_node_when_available(tmp_path, monkeypatch):
+    dev = tmp_path / "0000:8d:00.0"
+    dev.mkdir()
+    (dev / "dev_id").write_text("8\n")
+    (dev / "numa_node").write_text("2\n")
+    monkeypatch.setattr(reflow_utils, "_PCI_DEVICES_DIR", str(tmp_path))
+    assert reflow_utils._npu_numa_node_for_card(4) == 2
+
+
+def test_npu_numa_node_falls_back_to_card_index_for_matching_topology(tmp_path, monkeypatch):
+    for phy in range(16):
+        dev = tmp_path / f"0000:{phy:02x}:00.0"
+        dev.mkdir()
+        (dev / "dev_id").write_text(f"{phy}\n")
+        (dev / "numa_node").write_text("-1\n")
+    monkeypatch.setattr(reflow_utils, "_PCI_DEVICES_DIR", str(tmp_path))
+    monkeypatch.setattr(reflow_utils, "numa_cores_by_id", lambda: {node: [node] for node in range(8)})
+    assert reflow_utils._npu_numa_node_for_card(4) == 4
+    assert reflow_utils._npu_numa_node_for_card(8) == -1
+
+
+def test_gpu_topology_helpers_use_npu_device_attributes(monkeypatch):
+    accel = SimpleNamespace(device_name=lambda: "npu")
+    monkeypatch.setattr(reflow_utils, "get_accelerator", lambda: accel)
+    monkeypatch.setattr(reflow_utils, "_npu_card_index", lambda device: 4)
+    monkeypatch.setattr(reflow_utils, "_npu_numa_node_for_card", lambda card: 4)
+    monkeypatch.setattr(reflow_utils, "_npu_device_info", lambda device, attr: 76546056)
+    assert reflow_utils.gpu_numa_node_for_device(0) == 4
+    assert reflow_utils.gpu_pci_id(0) == 76546056
+
+
 def test_cpu_placement_options_are_validated():
     options = {
         "main_thread_core_type": "physical",

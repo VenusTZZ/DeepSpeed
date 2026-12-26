@@ -18,6 +18,73 @@ import deepspeed.comm as dist
 from deepspeed.accelerator import get_accelerator
 from deepspeed.utils import logger
 
+_PCI_DEVICES_DIR = '/sys/bus/pci/devices'
+_ACL_DEV_ATTR_PHY_CHIP_ID = 402
+_ACL_DEV_ATTR_SUPER_POD_DEVICE_ID = 403
+_acl_get_device_info = None
+
+
+def _npu_device_info(device_index, attr):
+    """Query an Ascend runtime device attribute; returns -1 when unavailable."""
+    global _acl_get_device_info
+    try:
+        if _acl_get_device_info is None:
+            import ctypes
+            lib = ctypes.CDLL('libascendcl.so')
+            fn = lib.aclrtGetDeviceInfo
+            fn.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.POINTER(ctypes.c_int64)]
+            fn.restype = ctypes.c_int
+            _acl_get_device_info = (ctypes, fn)
+        ctypes, fn = _acl_get_device_info
+        value = ctypes.c_int64(-1)
+        if fn(int(device_index), int(attr), ctypes.byref(value)) == 0:
+            return int(value.value)
+    except Exception:
+        pass
+    return -1
+
+
+def _npu_card_index(device_index):
+    # ACL_PHY_CHIP_ID reports the NPU card index (both dies on a card share it).
+    return _npu_device_info(device_index, _ACL_DEV_ATTR_PHY_CHIP_ID)
+
+
+def _npu_numa_node_for_card(card):
+    """Return the NUMA node for an Ascend card, or -1 when the topology cannot be read."""
+    if card < 0:
+        return -1
+    try:
+        names = os.listdir(_PCI_DEVICES_DIR)
+    except OSError:
+        names = []
+    cards = set()
+    for name in names:
+        path = os.path.join(_PCI_DEVICES_DIR, name)
+        try:
+            with open(os.path.join(path, 'dev_id')) as f:
+                dev_id = int(f.read().strip())
+        except (OSError, ValueError):
+            continue
+        cards.add(dev_id // 2)
+        if dev_id // 2 != card:
+            continue
+        try:
+            with open(os.path.join(path, 'numa_node')) as f:
+                node = int(f.read().strip())
+            if node >= 0:
+                return node
+        except (OSError, ValueError):
+            pass
+    # Ascend A3 nodes do not expose PCI numa_node in sysfs. When the host has as many NUMA
+    # nodes as NPU cards, each NPU card is attached to its indexed NUMA node.
+    try:
+        node_ids = sorted(numa_cores_by_id())
+        if card in node_ids and cards and len(cards) == len(node_ids):
+            return card
+    except Exception:
+        pass
+    return -1
+
 
 def resolve_available_cores():
     """Return (total_cpus, available_cores) honoring an existing process affinity."""
@@ -75,6 +142,15 @@ def gpu_numa_node_for_device(device_index):
     """Return the NUMA node id that a CUDA device's PCIe link is physically attached to, or -1
     if unknown. Reads the device's PCI address numa_node from sysfs, with an NVML memory-affinity
     fallback, so each rank binds to its GPU's real node instead of a positional guess."""
+    try:
+        if get_accelerator().device_name() == 'npu':
+            card = _npu_card_index(device_index)
+            if card >= 0:
+                node = _npu_numa_node_for_card(card)
+                if node >= 0:
+                    return node
+    except Exception:
+        pass
     bdf = None
     try:
         import torch
@@ -106,6 +182,13 @@ def gpu_numa_node_for_device(device_index):
 def gpu_pci_id(device_index):
     """Return a unique integer key for a CUDA device's real PCI address (domain/bus/device), used
     to order GPUs deterministically across ranks; -1 if unavailable."""
+    try:
+        if get_accelerator().device_name() == 'npu':
+            device_id = _npu_device_info(device_index, _ACL_DEV_ATTR_SUPER_POD_DEVICE_ID)
+            if device_id >= 0:
+                return device_id
+    except Exception:
+        pass
     try:
         import torch
         p = torch.cuda.get_device_properties(device_index)  #ignore-cuda

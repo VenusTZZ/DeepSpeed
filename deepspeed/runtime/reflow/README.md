@@ -85,7 +85,7 @@ NUMA-local CPU mask, and a worker restores that mask after running Persist.
 | `reflow_stage3.py` | `ReflowOptimizer_Stage3` (ZeRO-3 subclass): the bucketwise pipeline, the grad-copy / H2D streams, the split `step()`, the worker pools, and the affinity wiring. |
 | `reflow_cpu_adam.py` | `ReflowCPUAdam` (extends `DeepSpeedCPUAdam`): the half-grad / state-only / per-range Adam variants. Registers its native optimizer in a **separate** Reflow C++ registry with its own `opt_id` space, isolating it from any plain `DeepSpeedCPUAdam` in the process. |
 | `reflow_cpu_lion.py` | `ReflowCPULion` (extends `DeepSpeedCPULion`): the same half-grad / state-only / per-range variants for Lion's single-momentum update. Its own Reflow C++ registry in the `reflow_cpu_lion` extension. |
-| `reflow_utils.py` | `plan_cpu_core_layout()` — NUMA-aware affinity planning (reads each GPU's PCIe→NUMA node) — plus contiguous-range helpers for the bucketwise pipeline. Pure helpers, no optimizer state. |
+| `reflow_utils.py` | `plan_cpu_core_layout()` — NUMA-aware affinity planning (reads each GPU's PCIe→NUMA node; on Ascend NPU maps ACL card ids to the PCI/NUMA topology) — plus contiguous-range helpers for the bucketwise pipeline. Pure helpers, no optimizer state. |
 | `csrc/adam/reflow_cpu_adam_impl.cpp`, `csrc/includes/reflow_cpu_adam.h` | The SIMD CPU-Adam kernels and the `reflow_*` C++ entry points (half-grad param generation, half-grad state commit, and half-precision gradient accumulation). |
 | `csrc/lion/reflow_cpu_lion_impl.cpp`, `csrc/includes/reflow_cpu_lion.h` | The matching SIMD CPU-Lion kernels and `reflow_lion_*` C++ entry points (single-momentum, sign-based update). |
 | `csrc/includes/reflow_cpu_affinity.h` | Applies each worker CPU mask to its retained OpenMP helper threads when the worker moves or the state commit widens for backward. |
@@ -169,7 +169,8 @@ such parameters.
 Pick the core split for your CPU: with `C` cores visible per rank, reserve a few for the main thread
 and give the rest to the workers (e.g. on a 9-core-per-rank box, `main_thread_cores: 2` +
 `bucketwise_cores_per_worker: 7`). Use `deepspeed --bind_cores_to_rank` to assign CPU cores at launch.
-Check that each rank's CPU mask is local to its accelerator.
+Check that each rank's CPU mask is local to its accelerator. When the launcher does not pin ranks,
+Reflow queries ACL for the physical NPU and uses PCI topology to find its NUMA node when available.
 
 By default, counts refer to logical CPUs in the rank's affinity mask. The initializing thread is pinned
 to `main_thread_cores` CPU IDs and workers use the remaining IDs; SMT siblings may still be shared.
