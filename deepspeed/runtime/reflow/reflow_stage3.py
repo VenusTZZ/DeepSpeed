@@ -685,7 +685,11 @@ class ReflowOptimizer_Stage3(DeepSpeedZeroOptimizer_Stage3):
             return buffers
         comm_dtype = self.get_param_comm_dtype(params_to_release[0])
         bucket = self.ipg_buckets[comm_dtype]
-        norm_staging = self._unused_ipg_buffer(bucket, get_norm_dtype()) if is_boundary else None
+        norm_staging = None
+        if is_boundary:
+            # A double view bypasses the NPU conversion to FP32 used by standard ZeRO.
+            norm_dtype = torch.float if get_accelerator().device_name() == "npu" else get_norm_dtype()
+            norm_staging = self._unused_ipg_buffer(bucket, norm_dtype)
         accum_staging = None
         ipg_storage = None
         if stream_needs_sync and bucket.buffer is not None:

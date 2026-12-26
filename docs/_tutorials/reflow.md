@@ -2,7 +2,7 @@
 title: "Reflow"
 tags: training IO large-model
 ---
-Reflow is an asynchronous CPU-offload optimizer for ZeRO stage 3. Like [ZeRO-Offload](/tutorials/zero-offload/), it keeps the FP32 master weights and the optimizer state on the CPU and runs the optimizer there. The difference is *when* that CPU work runs: instead of a serial optimizer phase after backward, Reflow overlaps it with GPU compute, so the iteration spends less time waiting on the CPU.
+Reflow is an asynchronous CPU-offload optimizer for ZeRO stage 3. Like [ZeRO-Offload](/tutorials/zero-offload/), it keeps the FP32 master weights and the optimizer state on the CPU and runs the optimizer there. The difference is *when* that CPU work runs: instead of a serial optimizer phase after backward, Reflow overlaps it with accelerator compute, so the iteration spends less time waiting on the CPU.
 
 We recommend that you read the tutorials on [ZeRO](/tutorials/zero/) and [ZeRO-Offload](/tutorials/zero-offload/) before this one.
 
@@ -62,7 +62,9 @@ Reflow needs no model code changes. Enable it in the DeepSpeed configuration:
 
 DeepSpeed builds `ReflowCPUAdam` (or `ReflowCPULion` for Lion) for this configuration. A client `DeepSpeedCPUAdam`/`DeepSpeedCPULion` or PyTorch `Adam`/`AdamW` passed to `deepspeed.initialize` is remapped automatically. PyTorch optimizers require `"zero_force_ds_cpu_optimizer": false`. If you pass a client optimizer and an LR scheduler, pass a scheduler factory that accepts the remapped optimizer, or configure the scheduler in the DeepSpeed config. A scheduler already bound to the original optimizer is rejected. Passing a `ReflowCPUAdam` or `ReflowCPULion` without the `reflow` block is rejected. An empty `"reflow": {}` runs with the defaults; see the [configuration reference](/docs/config-json/#reflow) for every option. Partial optimizer offload (`offload_optimizer.ratio` below `1.0`) and a `data_types.grad_accum_dtype` different from the model dtype are not supported.
 
-Launch with `--bind_cores_to_rank` so each rank runs on the CPU cores local to its GPU:
+On Ascend NPUs, use the same `reflow` block. Check that each rank has access to CPU cores local to its NPU, especially when several devices share a NUMA node.
+
+Use `--bind_cores_to_rank` to give each rank a CPU affinity mask at launch:
 
 ```bash
 deepspeed --bind_cores_to_rank train.py --deepspeed_config ds_config.json

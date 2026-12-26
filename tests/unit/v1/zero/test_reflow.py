@@ -1700,6 +1700,14 @@ class TestReflowGradientStorage(DistributedTest):
             dst.zero_()
             accelerator = get_accelerator()
             accelerator.synchronize()
+            scratch_limit = 0 if contiguous_gradients else 1 << 20
+            if not contiguous_gradients and accelerator.device_name() == "npu":
+                # NPU allocation accounting includes padding and may charge an entire cached block.
+                # Measure one FP32 chunk under the same allocator conditions as the restore.
+                before = accelerator.memory_allocated()
+                chunk = dst.new_empty((scratch_limit // master.element_size(), ), dtype=master.dtype)
+                scratch_limit = accelerator.memory_allocated() - before
+                del chunk
             accelerator.reset_peak_memory_stats()
             baseline = accelerator.memory_allocated()
             # Isolate the restore from the rest of a skipped step. A subgroup is larger than the
@@ -1707,7 +1715,7 @@ class TestReflowGradientStorage(DistributedTest):
             optimizer._restore_fp16_params_from_master(0)
             peak = accelerator.max_memory_allocated() - baseline
             assert torch.equal(dst, expected)
-            assert peak <= (0 if contiguous_gradients else 1 << 20)
+            assert peak <= scratch_limit
         finally:
             engine.destroy()
 

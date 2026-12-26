@@ -104,7 +104,9 @@ SVE kernels only when the compiler also defines `__ARM_FEATURE_SVE`. Otherwise t
 The extensions build on first use by default. Set `DS_BUILD_REFLOW_CPU_ADAM=1`
 or `DS_BUILD_REFLOW_CPU_LION=1` to pre-build the corresponding extension.
 
-The CPU and CUDA backends expose both Reflow CPU optimizer builders.
+The CPU and CUDA backends expose both Reflow CPU optimizer builders. On Ascend, `op_builder/npu/reflow.py`
+registers the same host builders. Ready sends updated weights to the NPU in chunks through
+`_copy_ready_ranges`. The native batched transfer path is CUDA-only.
 
 A client that passes a plain `DeepSpeedCPUAdam` / `DeepSpeedCPULion` is auto-remapped to
 `ReflowCPUAdam` / `ReflowCPULion` when the `reflow` block is set (see
@@ -166,8 +168,8 @@ such parameters.
 
 Pick the core split for your CPU: with `C` cores visible per rank, reserve a few for the main thread
 and give the rest to the workers (e.g. on a 9-core-per-rank box, `main_thread_cores: 2` +
-`bucketwise_cores_per_worker: 7`). Launch with `deepspeed --bind_cores_to_rank` so each rank is
-pinned to the cores physically attached to its GPU.
+`bucketwise_cores_per_worker: 7`). Use `deepspeed --bind_cores_to_rank` to assign CPU cores at launch.
+Check that each rank's CPU mask is local to its accelerator.
 
 By default, counts refer to logical CPUs in the rank's affinity mask. The initializing thread is pinned
 to `main_thread_cores` CPU IDs and workers use the remaining IDs; SMT siblings may still be shared.
