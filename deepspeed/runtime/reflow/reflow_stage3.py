@@ -96,6 +96,9 @@ class ReflowOptimizer_Stage3(DeepSpeedZeroOptimizer_Stage3):
         # FP16/BF16 grads go straight to the CPU optimizer, which promotes them to FP32
         # internally, so the accumulation dtype stays half here.
         self.gradient_accumulation_dtype = self.dtype
+        # A view bypasses device-specific dtype conversion. Match the cast used by ZeRO's buffered norm.
+        empty_grad = torch.empty(0, dtype=self.dtype, device=get_accelerator().current_device_name())
+        self._norm_staging_dtype = empty_grad.to(get_norm_dtype()).dtype
         # The CPU optimizer is submitted per bucket during backward, so blocking after the base default of two
         # in-flight reduce events stalls the main thread that dispatches it.
         self.max_param_reduce_events = max(self.max_param_reduce_events, 4)
@@ -687,9 +690,7 @@ class ReflowOptimizer_Stage3(DeepSpeedZeroOptimizer_Stage3):
         bucket = self.ipg_buckets[comm_dtype]
         norm_staging = None
         if is_boundary:
-            # A double view bypasses the NPU conversion to FP32 used by standard ZeRO.
-            norm_dtype = torch.float if get_accelerator().device_name() == "npu" else get_norm_dtype()
-            norm_staging = self._unused_ipg_buffer(bucket, norm_dtype)
+            norm_staging = self._unused_ipg_buffer(bucket, self._norm_staging_dtype)
         accum_staging = None
         ipg_storage = None
         if stream_needs_sync and bucket.buffer is not None:

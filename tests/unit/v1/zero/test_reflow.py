@@ -1700,12 +1700,11 @@ class TestReflowGradientStorage(DistributedTest):
             dst.zero_()
             accelerator = get_accelerator()
             accelerator.synchronize()
-            scratch_limit = 0 if contiguous_gradients else 1 << 20
-            if not contiguous_gradients and accelerator.device_name() == "npu":
-                # NPU allocation accounting includes padding and may charge an entire cached block.
-                # Measure one FP32 chunk under the same allocator conditions as the restore.
+            scratch_limit = 0
+            if not contiguous_gradients:
+                # Measure one FP32 chunk including any allocator padding or block rounding.
                 before = accelerator.memory_allocated()
-                chunk = dst.new_empty((scratch_limit // master.element_size(), ), dtype=master.dtype)
+                chunk = dst.new_empty(((1 << 20) // master.element_size(), ), dtype=master.dtype)
                 scratch_limit = accelerator.memory_allocated() - before
                 del chunk
             accelerator.reset_peak_memory_stats()
