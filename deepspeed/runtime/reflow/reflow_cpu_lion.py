@@ -10,7 +10,7 @@ variants required by the Reflow async CPU-offload optimizer, mirroring
 :class:`~deepspeed.runtime.reflow.reflow_cpu_adam.ReflowCPUAdam`:
 
 * cpu_conversion: gradients arrive on CPU in half precision and are promoted to
-  FP32 inside the AVX kernel (the half-grad step methods).
+  FP32 inside the SIMD kernel (the half-grad step methods).
 * async_state: the parameter update and the optimizer-state (exp_avg) update are
   split into separate calls so the state update can run on a background worker
   (``step_state_halfgrad``).

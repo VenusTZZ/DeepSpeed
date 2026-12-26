@@ -9,7 +9,7 @@ ReflowCPUAdam extends :class:`DeepSpeedCPUAdam` with the additional CPU-Adam ste
 variants required by the Reflow async CPU-offload optimizer:
 
 * cpu_conversion: gradients arrive on CPU in half precision and are promoted to
-  FP32 inside the AVX kernel (the half-grad step methods).
+  FP32 inside the SIMD kernel (the half-grad step methods).
 * async_state: the parameter update and the optimizer-state (exp_avg/exp_avg_sq)
   update are split into separate calls so the state update can run on a background
   worker (``step_state_halfgrad``).
@@ -110,9 +110,9 @@ class ReflowCPUAdam(DeepSpeedCPUAdam):
 
     @classmethod
     def bf16_accumulate(cls, dst, src):
-        """Accumulate half-precision gradients using AVX: ``dst += src``.
+        """Accumulate half-precision gradients using SIMD: ``dst += src``.
 
-        Uses AVX512 for BF16 and AVX256/512 for FP16. Both tensors must be contiguous
+        Both tensors must be contiguous
         and share the same dtype (BF16 or FP16). Used to accumulate gradients across micro-steps.
         """
         if not hasattr(cls, '_cpu_adam_module'):

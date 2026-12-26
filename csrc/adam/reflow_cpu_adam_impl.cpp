@@ -67,10 +67,8 @@ int reflow_create_adam_optimizer(int optimizer_id,
                                  bool should_log,
                                  int num_threads)
 {
-    // The Reflow half-grad kernels exist only for AVX2/AVX-512; fail here instead of at the first
-    // step.
-#if !(defined(__AVX512__) or defined(__AVX256__))
-    throw std::runtime_error("Reflow Adam requires a CPU build with AVX2 or AVX-512 support");
+#ifndef REFLOW_HAS_SIMD
+    throw std::runtime_error("Reflow Adam requires a CPU build with AVX2, AVX-512 or NEON support");
 #endif
     auto parameter_opt = std::make_shared<Reflow_Adam_Optimizer>(
         alpha, betta1, betta2, eps, weight_decay, adamw_mode);
@@ -82,16 +80,18 @@ int reflow_create_adam_optimizer(int optimizer_id,
         ReflowOptimizerPair{parameter_opt, state_opt, std::make_shared<std::mutex>()};
 
     if (should_log) {
-        std::string avx_type = "";
+        std::string simd_type = "";
 #if defined(__AVX512__)
-        avx_type = "AVX512";
+        simd_type = "AVX512";
+#elif defined(__NEON__)
+        simd_type = "NEON";
 #else
-        avx_type = "AVX2";
+        simd_type = "AVX2";
 #endif
 
         printf("Reflow Adam Optimizer #%d is created with %s arithmetic capability.\n",
                optimizer_id,
-               avx_type.c_str());
+               simd_type.c_str());
         printf("Config: alpha=%f, betas=(%f, %f), weight_decay=%f, adam_w=%d\n",
                alpha,
                betta1,
@@ -116,7 +116,7 @@ void Reflow_Adam_Optimizer::Step_8_FP16_HalfGrad(float* _params_fp32,
                                                  float combined_scale)
 {
     size_t rounded_size = 0;
-#if defined(__AVX512__) or defined(__AVX256__)
+#ifdef REFLOW_HAS_SIMD
     Step_AVX_HalfGrad<8, ds_grad_precision_t, ds_state_precision_t, ds_store_precision_t, true>(
         &rounded_size,
         _params_fp32,
@@ -204,7 +204,7 @@ void Reflow_Adam_Optimizer::Step_8_State_HalfGrad(float* _params_fp32,
                                                   float combined_scale)
 {
     size_t rounded_size = 0;
-#if defined(__AVX512__) or defined(__AVX256__)
+#ifdef REFLOW_HAS_SIMD
     Step_AVX_HalfGrad<8, ds_grad_precision_t, ds_state_precision_t, float, false>(
         &rounded_size,
         _params_fp32,
@@ -386,7 +386,7 @@ int reflow_ds_adam_step_params_halfgrad(int optimizer_id,
             omp_set_num_threads(previous_threads);
         }
     };
-#if defined(__AVX512__) || defined(__AVX256__)
+#ifdef REFLOW_HAS_SIMD
     if (store_type == grad_type && grad_type == torch::kFloat16 && state_type == torch::kFloat32) {
         dispatch(c10::Half{}, float{});
     } else if (store_type == grad_type && grad_type == torch::kFloat16 &&
@@ -463,7 +463,7 @@ int reflow_ds_adam_state_step_halfgrad(int optimizer_id,
         opt->IncrementStep(step, beta1, beta2);
         opt->update_state(lr, epsilon, weight_decay, bias_correction);
     }
-#if defined(__AVX512__) or defined(__AVX256__)
+#ifdef REFLOW_HAS_SIMD
     if (grad_type == torch::kFloat16 && state_type == torch::kFloat32) {
         opt->Step_8_State_HalfGrad<c10::Half, float>(params_c.data_ptr<float>(),
                                                      grads_c.data_ptr<c10::Half>(),
@@ -478,7 +478,7 @@ int reflow_ds_adam_state_step_halfgrad(int optimizer_id,
                                                          exp_avg_sq_c.data_ptr<c10::Half>(),
                                                          param_size,
                                                          combined_scale);
-#if defined(__AVX512__) or defined(__AVX256__)
+#ifdef REFLOW_HAS_SIMD
     } else if (grad_type == torch::kBFloat16 && state_type == torch::kFloat32) {
         opt->Step_8_State_HalfGrad<c10::BFloat16, float>(params_c.data_ptr<float>(),
                                                          grads_c.data_ptr<c10::BFloat16>(),
@@ -513,7 +513,7 @@ int reflow_destroy_adam_optimizer(int optimizer_id)
     return 0;
 }
 
-/* BF16/FP16 gradient accumulation using AVX: dst[i] += src[i].
+/* BF16/FP16 gradient accumulation using SIMD: dst[i] += src[i].
  * Both tensors must be contiguous BF16/FP16 tensors on CPU.
  */
 int reflow_ds_bf16_accumulate(torch::Tensor& dst, torch::Tensor& src)
@@ -535,7 +535,7 @@ int reflow_ds_bf16_accumulate(torch::Tensor& dst, torch::Tensor& src)
         throw std::runtime_error("reflow_ds_bf16_accumulate: dst and src must have same dtype");
     }
 
-#if defined(__AVX512__) or defined(__AVX256__)
+#ifdef REFLOW_HAS_SIMD
     // Accumulation runs in bucket workers too; do not oversubscribe their smaller CPU masks.
     unsigned int num_threads = std::min(static_cast<unsigned int>(omp_get_max_threads()),
                                         reflow_get_available_cpu_count());
@@ -543,7 +543,7 @@ int reflow_ds_bf16_accumulate(torch::Tensor& dst, torch::Tensor& src)
         c10::BFloat16* dst_ptr = dst_c.data_ptr<c10::BFloat16>();
         c10::BFloat16* src_ptr = src_c.data_ptr<c10::BFloat16>();
 
-        // AVX512 BF16 accumulation: load as FP32, add, store as BF16.
+        // BF16 accumulation: load as FP32, add, store as BF16.
         constexpr int span = 8;
         size_t rounded_size = ROUND_DOWN(param_size, SIMD_WIDTH * span);
 
@@ -571,12 +571,12 @@ int reflow_ds_bf16_accumulate(torch::Tensor& dst, torch::Tensor& src)
     }
 #endif
 
-#if defined(__AVX512__) or defined(__AVX256__)
+#ifdef REFLOW_HAS_SIMD
     if (dst_type == torch::kFloat16) {
         c10::Half* dst_ptr = dst_c.data_ptr<c10::Half>();
         c10::Half* src_ptr = src_c.data_ptr<c10::Half>();
 
-        // AVX FP16 accumulation: load as FP32, add, store as FP16.
+        // FP16 accumulation: load as FP32, add, store as FP16.
         constexpr int span = 8;
         size_t rounded_size = ROUND_DOWN(param_size, SIMD_WIDTH * span);
 
@@ -604,6 +604,5 @@ int reflow_ds_bf16_accumulate(torch::Tensor& dst, torch::Tensor& src)
     }
 #endif
 
-    throw std::runtime_error(
-        "reflow_ds_bf16_accumulate: only BF16 and FP16 (with AVX2/AVX512) are supported");
+    throw std::runtime_error("reflow_ds_bf16_accumulate: only BF16 and FP16 are supported");
 }

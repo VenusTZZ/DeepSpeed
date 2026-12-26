@@ -1185,8 +1185,6 @@ class TestReflowOptimizerRequiresOptIn(DistributedTest):
     def test_rejects_reflow_optimizer_without_reflow_config(self, optimizer_type, builder):
         if not deepspeed.ops.__compatible_ops__.get(builder.NAME, False):
             pytest.skip("the CPU optimizer builder is not supported on this accelerator")
-        if builder().simd_width() not in ("-D__AVX512__", "-D__AVX256__"):
-            pytest.skip("the Reflow CPU optimizer requires AVX2 or AVX-512")
         model = SimpleModel(hidden_dim=16, nlayers=2)
         optimizer = optimizer_type(model.parameters())
         config = {"train_micro_batch_size_per_gpu": 1, "zero_optimization": {"stage": 0}}

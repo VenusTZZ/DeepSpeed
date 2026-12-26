@@ -24,15 +24,6 @@ inline void omp_set_num_threads(int) {}
 #include "reflow_ready.h"
 #include "reflow_simd.h"
 
-/* Enable madvise(MADV_HUGEPAGE) hints in the streaming kernels (Linux only).
- * Transparent huge pages reduce TLB pressure for the large, sequentially
- * streamed param/grad/state buffers.
- */
-#define USE_HUGE_PAGE 1
-#ifdef __linux__
-#include <sys/mman.h>
-#endif
-
 class Reflow_Adam_Optimizer {
 public:
     Reflow_Adam_Optimizer(float alpha = 1e-3,
@@ -57,7 +48,7 @@ public:
     }
     ~Reflow_Adam_Optimizer() {}
 
-#if defined(__AVX512__) or defined(__AVX256__)
+#ifdef REFLOW_HAS_SIMD
     // Adam over the SIMD-aligned prefix of a half-precision gradient. With store_half_params it
     // writes only the new FP16/BF16 params to half_params (param generation); otherwise it commits
     // the FP32 master and the state.
@@ -177,7 +168,7 @@ private:
     int _num_threads;
 };
 
-#if defined(__AVX512__) or defined(__AVX256__)
+#ifdef REFLOW_HAS_SIMD
 
 /* Half/BFloat16 gradient path: params stay FP32, grads are Half/BFloat16,
  * arithmetic is FP32, results stored to FP32 params and state.
@@ -198,7 +189,7 @@ void Reflow_Adam_Optimizer::Step_AVX_HalfGrad(size_t* rounded_size,
 {
     size_t new_rounded_size = ROUND_DOWN(_param_size, SIMD_WIDTH * span);
 
-#if defined(__linux__) && USE_HUGE_PAGE
+#ifdef REFLOW_USE_HUGE_PAGE
     if (!single_ready_writer && new_rounded_size > 0) {
         size_t page_size = 4096;
         auto madvise_bytes = [&](size_t elem_size) {
@@ -337,6 +328,18 @@ void Reflow_Adam_Optimizer::Step_AVX_HalfGrad_Loop(size_t rounded_size,
     const bool stream_output = store_half_params && reflow_stream_ready_output<span>(half_params);
     reflow_ready_loop(
         rounded_size, SIMD_WIDTH * span, single_ready_writer, stream_output, [&](size_t i) {
+#if defined(__NEON__) && !defined(__ARM_FEATURE_SVE)
+            // Keep the four input streams ahead of the NEON Adam update on Kunpeng 920.
+            if constexpr (span == 8) {
+                constexpr size_t ahead = 2 * SIMD_WIDTH * span;
+                if (i + ahead < rounded_size) {
+                    __builtin_prefetch(_params_fp32 + i + ahead);
+                    __builtin_prefetch(grads_half + i + ahead);
+                    __builtin_prefetch(_exp_avg + i + ahead);
+                    __builtin_prefetch(_exp_avg_sq + i + ahead);
+                }
+            }
+#endif
             AVX_Data grad_4[span];
             reflow_simd_load<span>(grad_4, grads_half + i);
             if (unscale_grads) { simd_mul<span>(grad_4, grad_4, unscale_factor); }
@@ -419,7 +422,7 @@ int reflow_ds_adam_state_step_halfgrad(int optimizer_id,
 
 int reflow_destroy_adam_optimizer(int optimizer_id);
 
-/* BF16/FP16 gradient accumulation using AVX (CPU-side gradient accumulation):
+/* BF16/FP16 gradient accumulation using SIMD (CPU-side gradient accumulation):
  * dst[i] += src[i]. Returns 0 on success.
  */
 int reflow_ds_bf16_accumulate(torch::Tensor& dst, torch::Tensor& src);

@@ -33,15 +33,6 @@ inline void omp_set_num_threads(int) {}
 #include "reflow_ready.h"
 #include "reflow_simd.h"
 
-/* Enable madvise(MADV_HUGEPAGE) hints in the streaming kernels (Linux only).
- * Transparent huge pages reduce TLB pressure for the large, sequentially
- * streamed param/grad/state buffers.
- */
-#define USE_HUGE_PAGE 1
-#ifdef __linux__
-#include <sys/mman.h>
-#endif
-
 class Reflow_Lion_Optimizer {
 public:
     Reflow_Lion_Optimizer(float alpha = 1e-3,
@@ -58,7 +49,7 @@ public:
     }
     ~Reflow_Lion_Optimizer() {}
 
-#if defined(__AVX512__) or defined(__AVX256__)
+#ifdef REFLOW_HAS_SIMD
     // Half/BFloat16 gradient path that updates params (FP32 master) + state.
     template <int span, typename ds_grad_precision_t, typename ds_state_precision_t>
     void Step_AVX_HalfGrad(size_t* rounded_size,
@@ -133,7 +124,7 @@ private:
     int _num_threads;
 };
 
-#if defined(__AVX512__) or defined(__AVX256__)
+#ifdef REFLOW_HAS_SIMD
 
 /* Half/BFloat16 gradient path: params stay FP32, grads are Half/BFloat16,
  * arithmetic is FP32, and the deferred commit writes the FP32 master and momentum.
@@ -178,7 +169,7 @@ void Reflow_Lion_Optimizer::Step_AVX_HalfGrad(size_t* rounded_size,
 
     new_rounded_size = ROUND_DOWN(_param_size, SIMD_WIDTH * span);
 
-#if defined(__linux__) && USE_HUGE_PAGE
+#ifdef REFLOW_USE_HUGE_PAGE
     if (new_rounded_size > 0) {
         size_t page_size = 4096;
         auto madvise_bytes = [&](size_t elem_size) {
@@ -209,8 +200,14 @@ void Reflow_Lion_Optimizer::Step_AVX_HalfGrad(size_t* rounded_size,
             reflow_simd_load<span>(param_4, _params_fp32 + i);
 
             AVX_Data tmp_4[span];
+#if defined(__NEON__)
+            // Match the Arm CPULion update, which rounds the gradient product first.
+            simd_mul<span>(tmp_4, grad_4, betta1_minus1_4);
+            simd_fma<span>(tmp_4, momentum_4, betta1_4, tmp_4);
+#else
             simd_mul<span>(tmp_4, momentum_4, betta1_4);
             simd_fma<span>(tmp_4, grad_4, betta1_minus1_4, tmp_4);
+#endif
             simd_and<span>(tmp_4, tmp_4, sign_mask_4);
             simd_xor<span>(tmp_4, tmp_4, step_size_4);
             if (use_weight_decay) {
@@ -219,8 +216,14 @@ void Reflow_Lion_Optimizer::Step_AVX_HalfGrad(size_t* rounded_size,
                 simd_add<span>(param_4, param_4, tmp_4);
             }
 
+#if defined(__NEON__)
+            // Match the Arm CPULion update, which rounds the gradient product first.
+            simd_mul<span>(tmp_4, grad_4, betta2_minus1_4);
+            simd_fma<span>(momentum_4, momentum_4, betta2_4, tmp_4);
+#else
             simd_mul<span>(momentum_4, momentum_4, betta2_4);
             simd_fma<span>(momentum_4, grad_4, betta2_minus1_4, momentum_4);
+#endif
 
             reflow_simd_store<span>(_params_fp32 + i, param_4);
             reflow_simd_store<span>(_exp_avg + i, momentum_4);
@@ -271,7 +274,7 @@ void Reflow_Lion_Optimizer::Step_AVX_FP16_HalfGrad(size_t* rounded_size,
 
     new_rounded_size = ROUND_DOWN(_param_size, SIMD_WIDTH * span);
 
-#if defined(__linux__) && USE_HUGE_PAGE
+#ifdef REFLOW_USE_HUGE_PAGE
     if (!single_ready_writer && new_rounded_size > 0) {
         size_t page_size = 4096;
         auto madvise_bytes = [&](size_t elem_size) {
@@ -303,8 +306,14 @@ void Reflow_Lion_Optimizer::Step_AVX_FP16_HalfGrad(size_t* rounded_size,
             reflow_simd_load<span>(param_4, _params_fp32 + i);
 
             AVX_Data tmp_4[span];
+#if defined(__NEON__)
+            // Match the Arm CPULion update, which rounds the gradient product first.
+            simd_mul<span>(tmp_4, grad_4, betta1_minus1_4);
+            simd_fma<span>(tmp_4, momentum_4, betta1_4, tmp_4);
+#else
             simd_mul<span>(tmp_4, momentum_4, betta1_4);
             simd_fma<span>(tmp_4, grad_4, betta1_minus1_4, tmp_4);
+#endif
             simd_and<span>(tmp_4, tmp_4, sign_mask_4);
             simd_xor<span>(tmp_4, tmp_4, step_size_4);
             if (use_weight_decay) {

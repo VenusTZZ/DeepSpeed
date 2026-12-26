@@ -75,7 +75,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
     m.def("reflow_bf16_accumulate",
           &reflow_ds_bf16_accumulate,
           pybind11::call_guard<pybind11::gil_scoped_release>(),
-          "Reflow CPU BF16/FP16 gradient accumulate using AVX, GIL-released (C++)",
+          "Reflow CPU BF16/FP16 gradient accumulate using SIMD, GIL-released (C++)",
           pybind11::arg("dst"),
           pybind11::arg("src"));
 }

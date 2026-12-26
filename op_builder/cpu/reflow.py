@@ -24,9 +24,11 @@ class ReflowCPUOp(CPUOpBuilder):
 
     def is_compatible(self, verbose=False):
         simd_width = self.simd_width()
+        if simd_width == '-D__NEON__':
+            return super().is_compatible(verbose)
         if simd_width not in ('-D__AVX256__', '-D__AVX512__'):
             if verbose:
-                self.warning(f'{self.name} requires an x86 CPU with AVX2 or AVX-512')
+                self.warning(f'{self.name} requires AVX2, AVX-512 or a non-SVE AArch64 host with NEON')
             return False
         flags = self._cpu_flags()
         required_flags = {'avx2', 'fma', 'f16c'}

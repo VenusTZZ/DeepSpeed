@@ -38,7 +38,7 @@ A `reflow` block in `zero_optimization` turns on three cooperating behaviors:
 
 2. **`cpu_conversion` — half-precision gradient transfer.**
    Gradients are copied to the CPU in their native BF16 precision and promoted to FP32 *inside*
-   the AVX CPU-Adam kernel. This halves the GPU→CPU traffic with no extra host-side cast, and removes
+   the SIMD CPU-Adam kernel. This halves the accelerator→CPU traffic with no extra host-side cast, and removes
    the CPU-side FP32 gradient buffer entirely — only the half-precision BF16 gradient is kept
    on the CPU — so CPU memory usage drops.
 
@@ -86,16 +86,23 @@ NUMA-local CPU mask, and a worker restores that mask after running Persist.
 | `reflow_cpu_adam.py` | `ReflowCPUAdam` (extends `DeepSpeedCPUAdam`): the half-grad / state-only / per-range Adam variants. Registers its native optimizer in a **separate** Reflow C++ registry with its own `opt_id` space, isolating it from any plain `DeepSpeedCPUAdam` in the process. |
 | `reflow_cpu_lion.py` | `ReflowCPULion` (extends `DeepSpeedCPULion`): the same half-grad / state-only / per-range variants for Lion's single-momentum update. Its own Reflow C++ registry in the `reflow_cpu_lion` extension. |
 | `reflow_utils.py` | `plan_cpu_core_layout()` — NUMA-aware affinity planning (reads each GPU's PCIe→NUMA node) — plus contiguous-range helpers for the bucketwise pipeline. Pure helpers, no optimizer state. |
-| `csrc/adam/reflow_cpu_adam_impl.cpp`, `csrc/includes/reflow_cpu_adam.h` | The AVX CPU-Adam kernels and the `reflow_*` C++ entry points (half-grad param generation, half-grad state commit, and half-precision gradient accumulation). |
-| `csrc/lion/reflow_cpu_lion_impl.cpp`, `csrc/includes/reflow_cpu_lion.h` | The matching AVX CPU-Lion kernels and `reflow_lion_*` C++ entry points (single-momentum, sign-based update). |
+| `csrc/adam/reflow_cpu_adam_impl.cpp`, `csrc/includes/reflow_cpu_adam.h` | The SIMD CPU-Adam kernels and the `reflow_*` C++ entry points (half-grad param generation, half-grad state commit, and half-precision gradient accumulation). |
+| `csrc/lion/reflow_cpu_lion_impl.cpp`, `csrc/includes/reflow_cpu_lion.h` | The matching SIMD CPU-Lion kernels and `reflow_lion_*` C++ entry points (single-momentum, sign-based update). |
 | `csrc/includes/reflow_cpu_affinity.h` | Applies each worker CPU mask to its retained OpenMP helper threads when the worker moves or the state commit widens for backward. |
 | `csrc/includes/reflow_simd.h` | Reflow-only SIMD conversions and streaming stores, layered on the shared `simd.h`. |
 | `csrc/adam/reflow_cpu_adam_bindings.cpp`, `csrc/lion/reflow_cpu_lion_bindings.cpp` | Reflow Python bindings and GIL-released worker wrappers, built as independent ReFlow CPU optimizer modules. |
 
-ReFlow builds its CPU Adam and Lion kernels independently from the standard CPU optimizer extensions.
-The ReFlow builders require an x86 CPU with AVX2 or AVX-512 and currently support CPU and CUDA
-accelerator configurations. They build on first use by default; set `DS_BUILD_REFLOW_CPU_ADAM=1`
+### CPU kernel selection
+
+Reflow builds its Adam and Lion extensions separately from the standard CPU optimizers.
+`ReflowCPUOp` in `op_builder/cpu/reflow.py` selects the instruction set from the host CPU capabilities.
+The x86 kernels require AVX2, FMA, and F16C. The AVX-512 path additionally requires AVX-512F, BW, DQ, and VL.
+On AArch64, the builder accepts 128-bit NEON on hosts without SVE. SVE hosts are unsupported.
+
+The extensions build on first use by default. Set `DS_BUILD_REFLOW_CPU_ADAM=1`
 or `DS_BUILD_REFLOW_CPU_LION=1` to pre-build the corresponding extension.
+
+The CPU and CUDA backends expose both Reflow CPU optimizer builders.
 
 A client that passes a plain `DeepSpeedCPUAdam` / `DeepSpeedCPULion` is auto-remapped to
 `ReflowCPUAdam` / `ReflowCPULion` when the `reflow` block is set (see
@@ -145,9 +152,10 @@ see `config.reflow_compat_check`), and with DeepCompile, whose ZeRO-3 backward r
 without `partition_grads`, where Reflow launches its workers (rejected in `DeepSpeedConfig`). The
 Muon optimizer is rejected too, from the config or as a client `MuonWithAuxAdam`: Reflow's CPU step
 runs Adam/Lion kernels on every subgroup and would drop Muon's orthogonalized update. Muon support
-needs to be implemented in the future. The
-Reflow kernels need a CPU Adam/Lion build with AVX2 or AVX-512; other builds raise an error when the
-optimizer is created. To fall back to plain ZeRO-Offload, drop the `reflow` block.
+needs to be implemented in the future.
+
+If the host does not meet the [CPU kernel requirements](#cpu-kernel-selection),
+remove the `reflow` block to use standard ZeRO-Offload.
 
 Per-parameter ZeRO-3 partition groups (e.g. AutoEP expert parallelism) run, and the grad-norm
 reduction follows each subgroup's partition and expert-parallel groups like the base optimizer, but

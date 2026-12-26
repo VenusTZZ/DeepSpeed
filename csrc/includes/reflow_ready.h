@@ -18,7 +18,10 @@
 #include <memory>
 #include <mutex>
 #include "reflow_cpu_affinity.h"
-#if defined(__linux__)
+// Keep huge-page hints on the original x86 path. Advising Ascend driver-mapped
+// pinned buffers on ARM can fault on the next CPU access.
+#if defined(__linux__) && (defined(__AVX512__) || defined(__AVX256__))
+#define REFLOW_USE_HUGE_PAGE
 #include <sys/mman.h>
 #endif
 
@@ -52,7 +55,7 @@ public:
         auto prepare_tensor = [size](const at::Tensor& tensor) {
             TORCH_CHECK(tensor.device().is_cpu() && tensor.is_contiguous() &&
                         static_cast<size_t>(tensor.numel()) == size);
-#if defined(__linux__)
+#ifdef REFLOW_USE_HUGE_PAGE
             // Advise once per range, before splitting it among writers.
             constexpr uintptr_t page_size = 4096;
             const auto addr = reinterpret_cast<uintptr_t>(tensor.data_ptr());

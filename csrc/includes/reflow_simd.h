@@ -5,6 +5,10 @@
 
 #include "simd.h"
 
+#if defined(__AVX512__) || defined(__AVX256__) || defined(__NEON__)
+#define REFLOW_HAS_SIMD
+#endif
+
 #if defined(__AVX512__)
 #define REFLOW_STREAM_PACKED(dst, value) _mm256_stream_si256(dst, value)
 #define REFLOW_PACK_FP16(value) _mm512_cvtps_ph(value, _MM_FROUND_TO_NEAREST_INT)
@@ -95,7 +99,22 @@ inline void reflow_simd_store_ready(T* dst, AVX_Data* src, bool stream_output)
         }
     }
 }
+#elif defined(__NEON__)
+// NEON uses the shared cached stores, including the BF16 round-to-nearest-even conversion.
+template <int span, typename T>
+inline bool reflow_stream_ready_output(T*)
+{
+    return false;
+}
 
+template <int span, typename T>
+inline void reflow_simd_store_ready(T* dst, AVX_Data* src, bool)
+{
+    simd_store<span>(dst, src);
+}
+#endif
+
+#ifdef REFLOW_HAS_SIMD
 template <int span, typename T>
 inline void reflow_simd_store(T* dst, AVX_Data* src)
 {

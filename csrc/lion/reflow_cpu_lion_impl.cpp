@@ -70,7 +70,7 @@ void Reflow_Lion_Optimizer::Step_8_FP16_HalfGrad(float* _params_fp32,
                                                  float combined_scale)
 {
     size_t rounded_size = 0;
-#if defined(__AVX512__) or defined(__AVX256__)
+#ifdef REFLOW_HAS_SIMD
     Step_AVX_FP16_HalfGrad<8, ds_store_precision_t, ds_grad_precision_t, ds_state_precision_t>(
         &rounded_size,
         _params_fp32,
@@ -144,7 +144,7 @@ void Reflow_Lion_Optimizer::Step_8_State_HalfGrad(float* _params_fp32,
                                                   float combined_scale)
 {
     size_t rounded_size = 0;
-#if defined(__AVX512__) or defined(__AVX256__)
+#ifdef REFLOW_HAS_SIMD
     Step_AVX_HalfGrad<8, ds_grad_precision_t, ds_state_precision_t>(
         &rounded_size, _params_fp32, grads_half, _exp_avg, _param_size, combined_scale);
     if (_param_size > rounded_size) {
@@ -215,10 +215,8 @@ int reflow_create_lion_optimizer(int optimizer_id,
                                  bool should_log,
                                  int num_threads)
 {
-    // The Reflow half-grad kernels exist only for AVX2/AVX-512; fail here instead of at the first
-    // step.
-#if !(defined(__AVX512__) or defined(__AVX256__))
-    throw std::runtime_error("Reflow Lion requires a CPU build with AVX2 or AVX-512 support");
+#ifndef REFLOW_HAS_SIMD
+    throw std::runtime_error("Reflow Lion requires a CPU build with AVX2, AVX-512 or NEON support");
 #endif
     auto parameter_opt =
         std::make_shared<Reflow_Lion_Optimizer>(alpha, betta1, betta2, weight_decay);
@@ -229,16 +227,18 @@ int reflow_create_lion_optimizer(int optimizer_id,
         ReflowLionOptimizerPair{parameter_opt, state_opt, std::make_shared<std::mutex>()};
 
     if (should_log) {
-        std::string avx_type = "";
+        std::string simd_type = "";
 #if defined(__AVX512__)
-        avx_type = "AVX512";
+        simd_type = "AVX512";
+#elif defined(__NEON__)
+        simd_type = "NEON";
 #else
-        avx_type = "AVX2";
+        simd_type = "AVX2";
 #endif
 
         printf("Reflow Lion Optimizer #%d is created with %s arithmetic capability.\n",
                optimizer_id,
-               avx_type.c_str());
+               simd_type.c_str());
         printf("Config: alpha=%f, betas=(%f, %f), weight_decay=%f\n",
                alpha,
                betta1,
@@ -340,7 +340,7 @@ int reflow_ds_lion_step_params_halfgrad(int optimizer_id,
             omp_set_num_threads(previous_threads);
         }
     };
-#if defined(__AVX512__) || defined(__AVX256__)
+#ifdef REFLOW_HAS_SIMD
     if (store_type == grad_type && grad_type == torch::kFloat16 && state_type == torch::kFloat32) {
         dispatch(c10::Half{}, float{});
     } else if (store_type == grad_type && grad_type == torch::kFloat16 &&
@@ -413,7 +413,7 @@ int reflow_ds_lion_state_step_halfgrad(int optimizer_id,
         opt->update_state(lr, weight_decay);
     }
     // state_opt keeps its default skip-store flags (false, false) -> commits master + momentum.
-#if defined(__AVX512__) or defined(__AVX256__)
+#ifdef REFLOW_HAS_SIMD
     if (grad_type == torch::kFloat16 && state_type == torch::kFloat32) {
         opt->Step_8_State_HalfGrad<c10::Half, float>(params_c.data_ptr<float>(),
                                                      grads_c.data_ptr<c10::Half>(),

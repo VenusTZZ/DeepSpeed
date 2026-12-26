@@ -13,8 +13,6 @@ The reference is the base ``DeepSpeedCPUAdam`` / ``DeepSpeedCPULion`` step, so t
 kernels are a faithful drop-in. They run purely on CPU; no GPU/distributed env is required.
 """
 
-from functools import lru_cache
-
 import pytest
 import torch
 from cpuinfo import get_cpu_info
@@ -44,13 +42,6 @@ def _skip_amd_fp16(grad_dtype):
         pytest.skip("cpu optimizers with half precision not supported on AMD CPUs")
 
 
-@lru_cache(maxsize=None)
-def _skip_without_avx(builder):
-    # The Reflow kernels exist only for AVX2/AVX-512; on other builds creating the optimizer raises.
-    if builder().simd_width() not in ("-D__AVX512__", "-D__AVX256__"):
-        pytest.skip("the CPU optimizer extension is not built with AVX2 or AVX-512")
-
-
 @pytest.mark.parametrize("optimizer_type", [ReflowCPUAdam, ReflowCPULion])
 def test_reflow_optimizer_rejects_low_precision_states(optimizer_type):
     param = torch.nn.Parameter(torch.ones(22, dtype=torch.bfloat16))
@@ -63,7 +54,6 @@ def test_reflow_optimizer_rejects_low_precision_states(optimizer_type):
 def test_reflow_optimizer_rejects_direct_step(optimizer_type, builder):
     if not deepspeed.ops.__compatible_ops__.get(builder.NAME, False):
         pytest.skip("the CPU optimizer builder is not supported on this accelerator")
-    _skip_without_avx(builder)
     param = torch.nn.Parameter(torch.ones(22, dtype=torch.bfloat16))
     param.grad = torch.ones_like(param)
     optimizer = optimizer_type([param], num_threads=1)
@@ -95,8 +85,7 @@ def test_reflow_builder_uses_shared_cpu_info_fallback(builder, monkeypatch):
 
 
 @pytest.mark.parametrize("builder", [ReflowCPUAdamBuilder, ReflowCPULionBuilder])
-def test_reflow_builder_rejects_non_avx_cpu(builder, monkeypatch):
-    # A compatible normal CPU optimizer must not imply that Reflow works on non-x86 hosts.
+def test_reflow_builder_rejects_scalar_cpu(builder, monkeypatch):
     monkeypatch.setattr(builder, "simd_width", lambda self: "-D__SCALAR__")
     assert not builder().is_compatible()
 
@@ -128,9 +117,19 @@ def test_reflow_builder_ignores_the_accelerator_name(builder, monkeypatch):
     import accelerator
 
     monkeypatch.setattr(accelerator, "get_accelerator", lambda: SimpleNamespace(_name="npu"))
+    monkeypatch.setattr(builder, "simd_width", lambda self: "-D__NEON__")
     assert builder().is_compatible()
     monkeypatch.setattr(builder, "simd_width", lambda self: "-D__SCALAR__")
     assert not builder().is_compatible()
+
+
+@pytest.mark.parametrize("builder", [ReflowCPUAdamBuilder, ReflowCPULionBuilder])
+@pytest.mark.parametrize("flags", [{"asimd"}, {"asimd", "sve"}])
+def test_reflow_builder_requires_non_sve_aarch64(builder, flags, monkeypatch):
+    import deepspeed.ops.op_builder.builder as builder_module
+
+    monkeypatch.setattr(builder_module, "_cpu_info", lambda: ("ARM_8", flags))
+    assert builder().is_compatible() == ("sve" not in flags)
 
 
 @pytest.mark.parametrize("normal, reflow, symbol", [
@@ -167,7 +166,7 @@ def test_standard_cpu_optimizer_builders_do_not_include_reflow():
 
 @pytest.mark.skipif(not deepspeed.ops.__compatible_ops__.get(ReflowCPUAdamBuilder.NAME, False),
                     reason="ReflowCPUAdamBuilder is not compatible on this system.")
-@pytest.mark.parametrize('model_size', [22, 128, 1000, 1024, 4096])
+@pytest.mark.parametrize('model_size', [5, 9, 17, 22, 33, 128, 1000, 1024, 4096])
 @pytest.mark.parametrize('grad_dtype', [torch.bfloat16, torch.half], ids=["bf16grad", "fp16grad"])
 @pytest.mark.parametrize('adamw_mode, weight_decay', [(True, 0.0), (True, 0.01), (False, 0.01)],
                          ids=["adamw_wd0", "adamw_wd0.01", "adam_wd0.01"])
@@ -179,7 +178,6 @@ class TestReflowCPUAdamDropIn:
     def test_two_phase_step_matches_base(self, model_size, grad_dtype, adamw_mode, weight_decay):
         from deepspeed.ops.adam import DeepSpeedCPUAdam
         _skip_amd_fp16(grad_dtype)
-        _skip_without_avx(ReflowCPUAdamBuilder)
         lr, b1, b2, eps = self.LR, self.BETA1, self.BETA2, self.EPS
         torch.manual_seed(1234 + model_size)
         param_fp32 = torch.randn(model_size, dtype=torch.float)
@@ -201,6 +199,9 @@ class TestReflowCPUAdamDropIn:
         # Several steps, so bias correction and non-zero moments are exercised.
         for step in range(1, self.STEPS + 1):
             grad_half = torch.randn(model_size, dtype=torch.float).to(grad_dtype)
+            # Repeating this exactly representable gradient exposes a one-ULP difference
+            # at step two if the tail and the reference fuse different momentum products.
+            grad_half[-1] = 0.0234375
             # The reflow kernel promotes the half grad to FP32 exactly, so the base step gets the promoted grad.
             base_param.grad = grad_half.float()
             base_opt.step()
@@ -256,7 +257,6 @@ class TestReflowCPULionDropIn:
 
     def test_phase2_halfgrad_matches_base(self, model_size, grad_dtype, weight_decay):
         _skip_amd_fp16(grad_dtype)
-        _skip_without_avx(ReflowCPULionBuilder)
         lr, b1, b2 = self.LR, self.BETA1, self.BETA2
         param_fp32, exp_avg, grad_half = self._inputs(model_size, grad_dtype)
         # The reflow kernel promotes the half grad to FP32 exactly, so the base reference gets the same
@@ -276,7 +276,6 @@ class TestReflowCPULionDropIn:
 
     def test_phase1_produces_bf16_and_defers(self, model_size, grad_dtype, weight_decay):
         _skip_amd_fp16(grad_dtype)
-        _skip_without_avx(ReflowCPULionBuilder)
         lr, b1, b2 = self.LR, self.BETA1, self.BETA2
         param_fp32, exp_avg, grad_half = self._inputs(model_size, grad_dtype)
         param_before = param_fp32.clone()
@@ -352,7 +351,6 @@ def test_reused_kernel_threads_follow_the_worker_cpu_mask(optimizer_kind):
     builder = ReflowCPUAdamBuilder if optimizer_kind == "adam" else ReflowCPULionBuilder
     if not deepspeed.ops.__compatible_ops__.get(builder.NAME, False):
         pytest.skip("CPU optimizer builder is not compatible")
-    _skip_without_avx(builder)
     module = builder().load()
     opt_id = _next_opt_id()
     param = torch.zeros(4096)
@@ -406,7 +404,6 @@ def test_accumulation_matches_addition_on_restricted_worker_cpus(dtype, size):
         pytest.skip("requires Linux thread affinity")
     if not deepspeed.ops.__compatible_ops__.get(ReflowCPUAdamBuilder.NAME, False):
         pytest.skip("ReflowCPUAdamBuilder is not compatible")
-    _skip_without_avx(ReflowCPUAdamBuilder)
     _skip_amd_fp16(dtype)
     module = ReflowCPUAdamBuilder().load()
     cpus = sorted(os.sched_getaffinity(0))
@@ -433,7 +430,6 @@ def test_adam_maximize_groups_match_pytorch(adamw_mode, model_size, combined_sca
     # deferred commit that reads changed live flags instead of the submitted step's snapshot.
     if not deepspeed.ops.__compatible_ops__.get(ReflowCPUAdamBuilder.NAME, False):
         pytest.skip('ReflowCPUAdamBuilder is not compatible')
-    _skip_without_avx(ReflowCPUAdamBuilder)
     generator = torch.Generator().manual_seed(4321)
     params = [torch.nn.Parameter(torch.randn(model_size, generator=generator)) for _ in range(2)]
     references = [torch.nn.Parameter(p.detach().clone()) for p in params]
