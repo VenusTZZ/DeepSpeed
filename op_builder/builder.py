@@ -432,14 +432,31 @@ class OpBuilder(ABC):
         return [x for x in args if len(x) > 0]
 
     def cpu_arch(self):
-        arch, _ = _cpu_info()
+        arch, flags = _cpu_info()
         if (arch or '').startswith('PPC_'):
             # gcc does not provide -march on PowerPC, use -mcpu instead
             return '-mcpu=native'
         elif arch == 'RISCV_64':
             # The vector extension must be in -march for the RVV kernels to compile.
             return '-march=rv64gcv' if self._riscv_has_vector() else '-march=rv64gc'
+        elif (arch or '').startswith('ARM') and 'sve' in flags:
+            return self._sve_cpu_arch(os.environ.get('CXX', 'c++')) or '-march=native'
         return '-march=native'
+
+    @staticmethod
+    @functools.lru_cache(maxsize=None)
+    def _sve_cpu_arch(compiler):
+        # Some compilers accept -march=native but omit SVE on newer CPUs.
+        # Preserve native tuning unless the preprocessor confirms a fallback is needed.
+        for target in ('-march=native', '-march=armv8.2-a+sve'):
+            cmd = shlex.split(compiler) + [target, '-dM', '-E', '-x', 'c++', '-']
+            try:
+                macros = subprocess.check_output(cmd, input=b'', stderr=subprocess.DEVNULL)
+            except (OSError, subprocess.CalledProcessError):
+                continue
+            if b'#define __ARM_FEATURE_SVE ' in macros:
+                return target
+        return None
 
     def _riscv_hwcap(self):
         # AT_HWCAP from the auxiliary vector, the same source getauxval(3) serves.
@@ -490,8 +507,10 @@ class OpBuilder(ABC):
             elif 'avx2' in flags:
                 return '-D__AVX256__'
         elif (arch or '').startswith('ARM') and 'sve' in flags:
-            return '-D__SVE__'
-        elif arch == 'ARM_8':
+            # Keep CPUAdam and Reflow on the same rounding path if neither target enables SVE.
+            if self._sve_cpu_arch(os.environ.get('CXX', 'c++')):
+                return '-D__SVE__'
+        if arch == 'ARM_8':
             # NEON is baseline on AArch64; vdivq/vsqrtq used by simd.h are A64-only,
             # so do not advertise it for 32-bit ARM.
             return '-D__NEON__'

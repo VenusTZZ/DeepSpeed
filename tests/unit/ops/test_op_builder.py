@@ -597,6 +597,25 @@ def test_installed_cuda_version_reports_a_runtime_only_cuda_home_as_missing(tmp_
             installed_cuda_version()
 
 
+@pytest.mark.parametrize("native, explicit, expected", [
+    (True, True, "-march=native"),
+    (False, True, "-march=armv8.2-a+sve"),
+    (False, False, "-march=native"),
+])
+def test_arm_sve_preserves_native_when_supported(monkeypatch, native, explicit, expected):
+    monkeypatch.setattr(builder_module, "_cpu_info", lambda: ("ARM_8", {"asimd", "sve"}))
+    monkeypatch.setenv("CXX", f"test-cxx-{native}-{explicit}")
+
+    def preprocess(cmd, **kwargs):
+        supported = native if "-march=native" in cmd else explicit
+        return b"#define __ARM_FEATURE_SVE 1\n" if supported else b"#define __ARM_NEON 1\n"
+
+    monkeypatch.setattr(subprocess, "check_output", preprocess)
+    builder = _StubCUDAOpBuilder()
+    assert builder.cpu_arch() == expected
+    assert builder.simd_width() == ("-D__SVE__" if native or explicit else "-D__NEON__")
+
+
 class _RaisingBuilder:
     name = "raising_stub"
 
