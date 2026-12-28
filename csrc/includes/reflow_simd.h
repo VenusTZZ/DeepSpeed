@@ -8,9 +8,11 @@
 #if defined(__SVE__) && defined(__ARM_FEATURE_SVE)
 #define REFLOW_HAS_SVE
 #include "reflow_sve.h"
+#elif defined(__AVX512__) || defined(__AVX256__) || defined(__NEON__)
+#define REFLOW_HAS_FIXED_SIMD
 #endif
 
-#if defined(__AVX512__) || defined(__AVX256__) || defined(__NEON__)
+#if defined(REFLOW_HAS_SVE) || defined(REFLOW_HAS_FIXED_SIMD)
 #define REFLOW_HAS_SIMD
 #endif
 
@@ -119,7 +121,7 @@ inline void reflow_simd_store_ready(T* dst, AVX_Data* src, bool)
 }
 #endif
 
-#ifdef REFLOW_HAS_SIMD
+#ifdef REFLOW_HAS_FIXED_SIMD
 template <int span, typename T>
 inline void reflow_simd_store(T* dst, AVX_Data* src)
 {
