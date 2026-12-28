@@ -98,8 +98,8 @@ NUMA-local CPU mask, and a worker restores that mask after running Persist.
 Reflow builds its Adam and Lion extensions separately from the standard CPU optimizers.
 `ReflowCPUOp` in `op_builder/cpu/reflow.py` selects the instruction set from the host CPU capabilities.
 The x86 kernels require AVX2, FMA, and F16C. The AVX-512 path additionally requires AVX-512F, BW, DQ, and VL.
-On AArch64, the builder keeps NEON available when it detects SVE. `reflow_simd.h` enables the native
-SVE kernels only when the compiler also defines `__ARM_FEATURE_SVE`. Otherwise the build uses NEON.
+On AArch64, the builder selects SVE when the host supports it and the compiler defines
+`__ARM_FEATURE_SVE` for the selected target. Otherwise it selects NEON. Each build uses one ISA macro.
 
 The extensions build on first use by default. Set `DS_BUILD_REFLOW_CPU_ADAM=1`
 or `DS_BUILD_REFLOW_CPU_LION=1` to pre-build the corresponding extension.

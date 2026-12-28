@@ -68,7 +68,8 @@ int reflow_create_adam_optimizer(int optimizer_id,
                                  int num_threads)
 {
 #ifndef REFLOW_HAS_SIMD
-    throw std::runtime_error("Reflow Adam requires a CPU build with AVX2, AVX-512 or NEON support");
+    throw std::runtime_error(
+        "Reflow Adam requires a CPU build with AVX2, AVX-512, NEON or SVE support");
 #endif
     auto parameter_opt = std::make_shared<Reflow_Adam_Optimizer>(
         alpha, betta1, betta2, eps, weight_decay, adamw_mode);

@@ -249,7 +249,8 @@ int reflow_create_lion_optimizer(int optimizer_id,
                                  int num_threads)
 {
 #ifndef REFLOW_HAS_SIMD
-    throw std::runtime_error("Reflow Lion requires a CPU build with AVX2, AVX-512 or NEON support");
+    throw std::runtime_error(
+        "Reflow Lion requires a CPU build with AVX2, AVX-512, NEON or SVE support");
 #endif
     auto parameter_opt =
         std::make_shared<Reflow_Lion_Optimizer>(alpha, betta1, betta2, weight_decay);

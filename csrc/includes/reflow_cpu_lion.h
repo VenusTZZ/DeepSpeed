@@ -49,7 +49,7 @@ public:
     }
     ~Reflow_Lion_Optimizer() {}
 
-#ifdef REFLOW_HAS_SIMD
+#ifdef REFLOW_HAS_FIXED_SIMD
     // Half/BFloat16 gradient path that updates params (FP32 master) + state.
     template <int span, typename ds_grad_precision_t, typename ds_state_precision_t>
     void Step_AVX_HalfGrad(size_t* rounded_size,
@@ -124,7 +124,7 @@ private:
     int _num_threads;
 };
 
-#ifdef REFLOW_HAS_SIMD
+#ifdef REFLOW_HAS_FIXED_SIMD
 
 /* Half/BFloat16 gradient path: params stay FP32, grads are Half/BFloat16,
  * arithmetic is FP32, and the deferred commit writes the FP32 master and momentum.

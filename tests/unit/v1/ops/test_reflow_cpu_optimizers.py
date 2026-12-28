@@ -129,7 +129,12 @@ def test_reflow_builder_accepts_aarch64(builder, flags, monkeypatch):
     import deepspeed.ops.op_builder.builder as builder_module
 
     monkeypatch.setattr(builder_module, "_cpu_info", lambda: ("ARM_8", flags))
-    assert builder().is_compatible()
+    monkeypatch.setenv("CXX", "reflow-test-sve-cxx")
+    monkeypatch.setattr(builder_module.subprocess, "check_output", lambda *a, **kw: b"#define __ARM_FEATURE_SVE 1\n")
+    op = builder()
+    assert op.is_compatible()
+    expected = "-D__SVE__" if "sve" in flags else "-D__NEON__"
+    assert set(op.cxx_args()) & {"-D__NEON__", "-D__SVE__"} == {expected}
 
 
 @pytest.mark.parametrize("normal, reflow, symbol", [
