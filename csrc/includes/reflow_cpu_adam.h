@@ -48,7 +48,7 @@ public:
     }
     ~Reflow_Adam_Optimizer() {}
 
-#ifdef REFLOW_HAS_SIMD
+#ifdef REFLOW_HAS_FIXED_SIMD
     // Adam over the SIMD-aligned prefix of a half-precision gradient. With store_half_params it
     // writes only the new FP16/BF16 params to half_params (param generation); otherwise it commits
     // the FP32 master and the state.
@@ -168,7 +168,7 @@ private:
     int _num_threads;
 };
 
-#ifdef REFLOW_HAS_SIMD
+#ifdef REFLOW_HAS_FIXED_SIMD
 
 /* Half/BFloat16 gradient path: params stay FP32, grads are Half/BFloat16,
  * arithmetic is FP32, results stored to FP32 params and state.
