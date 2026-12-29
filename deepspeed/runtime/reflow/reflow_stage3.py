@@ -67,6 +67,7 @@ class ReflowOptimizer_Stage3(DeepSpeedZeroOptimizer_Stage3):
         # calls initialize_optimizer_states, which sizes the Reflow gradient slots.
         self._cpu_grad_double_buffers = []
         self._active_grad_buffer_idx = 0
+        self._clip_streak = 0
         self._pending_grad_ready = False
         self._reflow_window_grad_ids = set()
         self._reflow_boundary_grad_ids = set()
@@ -1166,6 +1167,11 @@ class ReflowOptimizer_Stage3(DeepSpeedZeroOptimizer_Stage3):
         if not self.is_gradient_accumulation_boundary():
             return
 
+        # A clipped preview would be discarded. Wait for the final scale after
+        # consecutive clips, leaving isolated clips on the ordinary schedule.
+        if self._clip_streak >= 2:
+            return
+
         enq_submit = getattr(self, "_bucketwise_enq_submit", None)
         if enq_submit is None:
             self._bucketwise_enqueue_range(sub_group_id, dest_offset, num_elements, copy_event, stage_checkpoint)
@@ -1704,7 +1710,8 @@ class ReflowOptimizer_Stage3(DeepSpeedZeroOptimizer_Stage3):
         global_grad_norm = scaled_global_grad_norm / self.loss_scale
         combined_scale = float(self._combined_grad_scale(scaled_global_grad_norm))
 
-        if combined_scale != preview_scale:
+        # A deferred step needs one full pass even when clipping has stopped.
+        if self._clip_streak >= 2 or combined_scale != preview_scale:
             # Clipping and dynamic scale growth both invalidate old-scale previews. Join
             # started work before the final pass fences H2D and reuses its pinned output.
             self._bucketwise_wait_inflight_updates(discard_queued=True)
@@ -1727,6 +1734,10 @@ class ReflowOptimizer_Stage3(DeepSpeedZeroOptimizer_Stage3):
             if scaler_state is not None:
                 vars(self.loss_scaler).update(scaler_state)
             raise
+        if self.clip_grad > 0. and not self.dynamic_loss_scale and not self.offload_param and not self.swap_optimizer:
+            self._clip_streak = self._clip_streak + 1 if combined_scale != preview_scale else 0
+        else:
+            self._clip_streak = 0
         self._global_grad_norm = global_grad_norm
         # NVMe optimizer subgroups deferred their CPU-Adam (state not resident during backward); run
         # it now with the state swapped in around it, before committing step counters / the async loop.
