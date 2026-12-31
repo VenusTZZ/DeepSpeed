@@ -23,6 +23,17 @@ DIRECT_IO_ALIGN = 4096
 FICLONE = 0x40049409
 
 
+def decode_frozen_fragment(codes, scale):
+    """Decode one rank's symmetric INT8 groups without loading the accelerator quantizer."""
+    if codes.dtype != torch.int8 or scale.dtype != torch.float32:
+        raise ValueError("Expected INT8 frozen weights and FP32 scales")
+    if scale.ndim != 2 or scale.shape[1] != 1 or not scale.numel() or codes.numel() % scale.numel():
+        raise ValueError("Invalid scale layout for quantized frozen weights")
+    groups = codes.view(scale.numel(), -1)
+    # ZeRO's weight quantizer rounds to FP16 before casting to the parameter dtype.
+    return (groups.float() * scale).half().view_as(codes)
+
+
 def glob_checkpoint_files(directory, pattern):
     """Match file names literally under the given directory except for wildcards in the pattern."""
     return glob.glob(os.path.join(glob.escape(os.fspath(directory)), pattern))

@@ -88,6 +88,8 @@ from deepspeed.checkpoint.constants import (
     EXPERT_PARAMETER_PATTERNS,
     FOLDING_METADATA_KEY,
     FROZEN_PARAM_FRAGMENTS,
+    FROZEN_PARAM_QUANTIZED,
+    FROZEN_PARAM_SHAPES,
     OPTIMIZER_STATE_DICT,
     UNIVERSAL_CHECKPOINT_INFO,
     UNIVERSAL_CHECKPOINT_VERSION_KEY,
@@ -101,6 +103,7 @@ from deepspeed.checkpoint.autoep_zero3_metadata import (
 from deepspeed.checkpoint.affine import AFFINE_MAP_FORMAT_VERSION
 from deepspeed.checkpoint.autoep_affine import autoep_experts_for_rank
 from deepspeed.checkpoint.utils import clone_tensors_for_torch_save, copy_state_except, detach_tensors
+from deepspeed.checkpoint.utils import decode_frozen_fragment
 from deepspeed.checkpoint.ds_to_universal import dp_index_to_str
 from deepspeed.runtime.sparse_tensor import SparseTensor
 
@@ -5051,6 +5054,7 @@ class DeepSpeedEngine(Module):
 
         if checkpoint.get(FROZEN_PARAM_FRAGMENTS, None) is not None:
             saved_frozen_params = checkpoint[FROZEN_PARAM_FRAGMENTS]
+            quantized_fragments = checkpoint.get(FROZEN_PARAM_QUANTIZED, {})
             restored_experts = DeepSpeedEngine._autoep_expert_parameter_names(None, self.module)
             for param in self.module.parameters():
                 if is_optimized_parameter(param):
@@ -5062,7 +5066,10 @@ class DeepSpeedEngine(Module):
                     # AutoEP already loaded this rank's expert files above. The
                     # shared checkpoint's frozen fragments belong to EP rank 0.
                     continue
-                self._restore_frozen_param_fragment(param, saved_frozen_params[name].data)
+                if name in quantized_fragments:
+                    self._restore_quantized_fragment(param, name, *quantized_fragments[name])
+                else:
+                    self._restore_frozen_param_fragment(param, saved_frozen_params[name].data)
 
     def _get_zero_ckpt_prefix(self, dp_rank, bf16_mode):
         return f'{"bf16_" if bf16_mode else ""}zero_pp_rank_{dp_rank}'
@@ -5557,7 +5564,7 @@ class DeepSpeedEngine(Module):
                 'module', 'skipped_steps', 'global_steps', 'dp_world_size', 'mp_world_size', 'data_sampler',
                 'random_ltd'
             ]
-        client_state = {}
+        deepspeed_states.extend([FROZEN_PARAM_SHAPES, FROZEN_PARAM_FRAGMENTS, FROZEN_PARAM_QUANTIZED])
 
         if load_lr_scheduler_states:
             deepspeed_states.append('lr_scheduler')
@@ -5908,15 +5915,15 @@ class DeepSpeedEngine(Module):
         return full_state_dict
 
     def _common_checkpoint_state(self, module_state_dict, zero_optimizer_state, save_frozen_param):
+        frozen = dict(frozen_param_shapes=None, frozen_param_fragments=None)
+        if save_frozen_param:
+            frozen = self._get_zero_frozen_param_attributes()
         return dict(module=module_state_dict,
                     buffer_names=self._get_buffer_names(),
                     optimizer=self.optimizer.state_dict() if self.optimizer and not zero_optimizer_state else None,
                     param_shapes=self._get_zero_param_shapes() if self.optimizer and zero_optimizer_state else None,
-                    frozen_param_shapes=self._get_zero_frozen_param_attributes(self._get_param_shape_func)
-                    if save_frozen_param else None,
+                    **frozen,
                     shared_params=self._get_shared_params() if self.optimizer and zero_optimizer_state else None,
-                    frozen_param_fragments=self._get_zero_frozen_param_attributes(self._get_param_fragment_func)
-                    if save_frozen_param else None,
                     lr_scheduler=self.lr_scheduler.state_dict() if self.lr_scheduler is not None else None,
                     data_sampler=self.training_dataloader.data_sampler.state_dict() if
                     (self.training_dataloader is not None and self.curriculum_learning_enabled()) else None,
@@ -6316,17 +6323,20 @@ class DeepSpeedEngine(Module):
 
         return buffer_names
 
-    def _get_param_shape_func(self, param):
-        return param.ds_shape if hasattr(param, 'ds_id') else param.shape
-
-    def _get_param_fragment_func(self, param):
+    def _restore_quantized_fragment(self, param, name, codes, scale):
         tensor = param.ds_tensor if hasattr(param, 'ds_id') else param
-        if is_quantized_partition(tensor):
-            # Checkpoints store full-precision fragments; raw int8 codes have no scales.
-            tensor = get_weight_quantizer().dequantize(tensor.data,
-                                                       getattr(tensor, QUANT_SCALE_ATTR),
-                                                       dtype=param.dtype)
-        return tensor.detach().cpu()
+        if codes.shape != tensor.shape or codes.dtype != torch.int8:
+            raise ValueError(f"Invalid INT8 partition for {name}, expected shape {tensor.shape}")
+        if not is_quantized_partition(tensor):
+            tensor.data.copy_(decode_frozen_fragment(codes, scale))
+            return
+
+        # copy_ would silently broadcast a single scale over all groups.
+        dst_scale = getattr(tensor, QUANT_SCALE_ATTR)
+        if scale.shape != dst_scale.shape or scale.dtype != torch.float32:
+            raise ValueError(f"Invalid FP32 scales for {name}, expected shape {dst_scale.shape}")
+        tensor.data.copy_(codes)
+        dst_scale.copy_(scale)
 
     def _restore_frozen_param_fragment(self, param, saved):
         if saved.dtype == torch.int8:
@@ -6349,8 +6359,10 @@ class DeepSpeedEngine(Module):
         tensor.data = quantized
         setattr(tensor, QUANT_SCALE_ATTR, scale)
 
-    def _get_zero_frozen_param_attributes(self, attr_func):
-        frozen_param_fragments = OrderedDict()
+    def _get_zero_frozen_param_attributes(self):
+        shapes = OrderedDict()
+        fragments = OrderedDict()
+        quantized = {}
 
         # "Frozen" here means "not owned by the optimizer", which also covers zero-element
         # parameters: they are not in the flat groups, so this is where their shape is saved.
@@ -6360,9 +6372,19 @@ class DeepSpeedEngine(Module):
             if param not in self.param_names:
                 raise ValueError(f"failed to find frozen {param} in named params")
             name = self.param_names[param]
-            frozen_param_fragments[name] = attr_func(param)
+            shapes[name] = param.ds_shape if hasattr(param, 'ds_id') else param.shape
+            tensor = param.ds_tensor if hasattr(param, 'ds_id') else param
+            if is_quantized_partition(tensor):
+                # Decoding can map distinct INT8 codes to the same floating-point value.
+                scale = getattr(tensor, QUANT_SCALE_ATTR)
+                quantized[name] = (tensor.detach().cpu(), scale.detach().cpu())
+            else:
+                fragments[name] = tensor.detach().cpu()
 
-        return frozen_param_fragments
+        state = dict(frozen_param_shapes=shapes, frozen_param_fragments=fragments)
+        if quantized:
+            state[FROZEN_PARAM_QUANTIZED] = quantized
+        return state
 
     def _get_zero_param_shapes(self):
         """Returns a dict of name to shape mapping, only for the flattened fp32 weights saved by the

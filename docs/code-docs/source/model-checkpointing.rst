@@ -11,6 +11,22 @@ Saving Training Checkpoints
 ---------------------------
 .. autofunction:: deepspeed.DeepSpeedEngine.save_checkpoint
 
+Quantized frozen weights in ZeRO-3
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+With ``zero_quantized_nontrainable_weights``, ZeRO-3 saves each quantized
+partition's INT8 codes and FP32 scales in ``frozen_param_quantized``.
+Restoring with the same partition layout preserves both tensors exactly.
+Only unquantized frozen partitions appear in ``frozen_param_fragments``.
+
+Use a DeepSpeed version that supports this format to resume training or
+export weights. Older readers expect all frozen weights in
+``frozen_param_fragments`` and cannot read the compact entries.
+Checkpoints containing decoded floating-point fragments still load, but
+re-quantization can change the original codes. The updated ``zero_to_fp32.py``
+decodes each partition on CPU, rounding to FP16 as the weight quantizer
+does before converting to FP32.
+
 
 ZeRO Checkpoint fp32 Weights Recovery
 -------------------------------------

@@ -31,10 +31,12 @@ from dataclasses import dataclass
 # while this script doesn't use deepspeed to recover data, since the checkpoints are pickled with
 # DeepSpeed data structures it has to be available in the current python environment.
 from deepspeed.utils import logger
+from deepspeed.checkpoint.utils import decode_frozen_fragment
 from deepspeed.checkpoint.constants import (DS_VERSION, OPTIMIZER_STATE_DICT, SINGLE_PARTITION_OF_FP32_GROUPS,
                                             FP32_FLAT_GROUPS, ZERO_STAGE, PARTITION_COUNT, PARAM_SHAPES, BUFFER_NAMES,
-                                            FROZEN_PARAM_SHAPES, FROZEN_PARAM_FRAGMENTS, AUTOEP_LAYERS_KEY,
-                                            AUTOEP_LAYERS_KEY_LEGACY, AUTOEP_ZERO3_EXPERT_STATE_FORMAT_KEY,
+                                            FROZEN_PARAM_SHAPES, FROZEN_PARAM_FRAGMENTS, FROZEN_PARAM_QUANTIZED,
+                                            AUTOEP_LAYERS_KEY, AUTOEP_LAYERS_KEY_LEGACY,
+                                            AUTOEP_ZERO3_EXPERT_STATE_FORMAT_KEY,
                                             AUTOEP_ZERO3_PARTITIONED_EXPERT_STATE_FORMAT, PARAM_ALIGNMENT_PADDINGS)
 
 
@@ -46,6 +48,7 @@ class zero_model_state:
     ds_version: int
     frozen_param_shapes: dict()
     frozen_param_fragments: dict()
+    frozen_param_quantized: dict = None
 
 
 debug = 0
@@ -191,7 +194,8 @@ def parse_model_states(files):
                                          shared_params=shared_params,
                                          ds_version=ds_version,
                                          frozen_param_shapes=frozen_param_shapes,
-                                         frozen_param_fragments=frozen_param_fragments)
+                                         frozen_param_fragments=frozen_param_fragments,
+                                         frozen_param_quantized=state_dict.get(FROZEN_PARAM_QUANTIZED))
         zero_model_states.append(z_model_state)
 
     return zero_model_states
@@ -448,7 +452,14 @@ def _zero3_merge_frozen_params(state_dict, world_size, zero_model_states):
         unpartitioned_numel = shape.numel()
         total_numel += unpartitioned_numel
 
-        param_frags = tuple(model_state.frozen_param_fragments[name] for model_state in zero_model_states)
+        param_frags = []
+        for model_state in zero_model_states:
+            if model_state.frozen_param_quantized and name in model_state.frozen_param_quantized:
+                codes, scale = model_state.frozen_param_quantized[name]
+                fragment = decode_frozen_fragment(codes, scale).float()
+            else:
+                fragment = model_state.frozen_param_fragments[name]
+            param_frags.append(fragment)
         state_dict[name] = torch.cat(param_frags, 0).narrow(0, 0, unpartitioned_numel).view(shape)
 
         partitioned_numel, partitioned_padding_numel = zero3_partitioned_param_info(unpartitioned_numel, world_size)

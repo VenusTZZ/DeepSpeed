@@ -13,6 +13,8 @@ import deepspeed
 import deepspeed.comm as dist
 from deepspeed.accelerator import get_accelerator
 from deepspeed.ops.op_builder import QuantizerBuilder
+from deepspeed.runtime.zero.weight_quantizer import get_weight_quantizer
+from deepspeed.utils.zero_to_fp32 import get_fp32_state_dict_from_zero_checkpoint
 
 from unit.common import DistributedTest
 from unit.util import torch_assert_close
@@ -82,7 +84,7 @@ def _config(world_size, hpz_partition_size=None):
     }
 
 
-def _check_quantized_partition(param, full_weight, rank, steps=1.05):
+def _check_quantized_partition(param, full_weight, rank):
     q = param.ds_tensor.data
     scale = param.ds_tensor.ds_quant_scale
     assert q.dtype == torch.int8
@@ -93,9 +95,7 @@ def _check_quantized_partition(param, full_weight, rank, steps=1.05):
     dequantized = q.view(groups, elems).float() * scale.view(groups, 1)
     start = rank * q.numel()
     expected = full_weight.reshape(-1)[start:start + q.numel()].float().view(groups, elems)
-    # One stored scale is one quantization step. A checkpoint round trip
-    # dequantizes before saving and re-quantizes on load, so allow two steps.
-    bound = scale.view(groups, 1).expand(groups, elems) * steps
+    bound = scale.view(groups, 1).expand(groups, elems) * 1.05
     assert torch.all((dequantized - expected).abs() <= bound)
 
 
@@ -297,7 +297,8 @@ class TestZeroQuantizedNontrainableWeights(DistributedTest):
             engine.destroy()
 
     @pytest.mark.world_size(2)
-    def test_checkpoint_roundtrip_restores_frozen_weights(self, class_tmpdir):
+    @pytest.mark.parametrize("load_module_only", [False, True])
+    def test_checkpoint_roundtrip_restores_frozen_weights(self, class_tmpdir, load_module_only):
         if not _QUANTIZER_AVAILABLE:
             pytest.skip("quantizer op is not available")
         if not get_accelerator().is_fp16_supported():
@@ -312,7 +313,11 @@ class TestZeroQuantizedNontrainableWeights(DistributedTest):
         initial = {name: p.detach().clone() for name, p in model.named_parameters()}
         engine, *_ = deepspeed.initialize(model=model, model_parameters=model.parameters(), config=_config(world_size))
         try:
-            engine.save_checkpoint(ckpt_dir, tag="roundtrip")
+            frozen = {}
+            for name in ("w1", "w2"):
+                shard = getattr(model, name).ds_tensor
+                frozen[name] = (shard.clone(), shard.ds_quant_scale.clone())
+            engine.save_checkpoint(ckpt_dir, tag="roundtrip", client_state={"epoch": 1})
         finally:
             engine.destroy()
 
@@ -325,12 +330,44 @@ class TestZeroQuantizedNontrainableWeights(DistributedTest):
                                           model_parameters=reloaded.parameters(),
                                           config=_config(world_size))
         try:
-            engine.load_checkpoint(ckpt_dir, tag="roundtrip")
+            _, client_state = engine.load_checkpoint(ckpt_dir, tag="roundtrip", load_module_only=load_module_only)
+            assert client_state["epoch"] == 1
+            assert "frozen_param_quantized" not in client_state
+            exported = get_fp32_state_dict_from_zero_checkpoint(ckpt_dir, tag="roundtrip")
             for name in ("w1", "w2"):
-                _check_quantized_partition(getattr(reloaded, name), initial[name], rank, steps=3.05)
+                shard = getattr(reloaded, name).ds_tensor
+                codes, scales = frozen[name]
+                assert torch.equal(shard, codes)
+                assert torch.equal(shard.ds_quant_scale, scales)
+                decoded = get_weight_quantizer().dequantize(codes, scales)
+                exported_shard = exported[name].flatten().chunk(world_size)[rank]
+                assert exported_shard.dtype == torch.float32
+                assert torch.equal(exported_shard, decoded.cpu().float())
+                _check_quantized_partition(getattr(reloaded, name), initial[name], rank)
             out = engine(inputs)
             ref_out = _reference(initial["w1"], initial["w2"], initial["h"], inputs)
             torch_assert_close(out, ref_out, rtol=1e-2, atol=_FORWARD_TOL)
+        finally:
+            engine.destroy()
+
+    @pytest.mark.world_size(1)
+    def test_checkpoint_rejects_broadcast_scale(self):
+        if not _QUANTIZER_AVAILABLE or not get_accelerator().is_fp16_supported():
+            pytest.skip("requires fp16 and the quantizer op")
+        model = _QuantizedLeaf().half().to(get_accelerator().current_device_name())
+        engine, *_ = deepspeed.initialize(model=model, model_parameters=model.parameters(), config=_config(1))
+        try:
+            shard = model.w1.ds_tensor
+            # A single group scale would silently broadcast across the entire partition.
+            checkpoint = {
+                "module": model.state_dict(),
+                "frozen_param_fragments": {},
+                "frozen_param_quantized": {
+                    "w1": (shard.cpu(), shard.ds_quant_scale[:1].cpu())
+                }
+            }
+            with pytest.raises(ValueError):
+                engine.load_module_state_dict(checkpoint)
         finally:
             engine.destroy()
 
